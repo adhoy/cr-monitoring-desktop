@@ -1,0 +1,36 @@
+appId: com.telco.cr-monitoring
+productName: KPI Monitor
+copyright: Copyright © 2026
+
+directories:
+  buildResources: public
+  output: release
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+
+# duckdb is a native addon; ship the unpacked binary so it can be required.
+asarUnpack:
+  - node_modules/duckdb/**/*
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: public/icon.ico
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  installerIcon: public/icon.ico
+  uninstallerIcon: public/icon.ico
+  shortcutName: KPI Monitor
+
+mac:
+  target: dmg
+  icon: public/icon.icns
+
+linux:
+  target: AppImage
+  icon: public/icon.png

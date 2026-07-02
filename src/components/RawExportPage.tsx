@@ -1,0 +1,363 @@
+import { useMemo, useState } from "react";
+import { T } from "@/design/tokens";
+import { useAppStore } from "@/store/useAppStore";
+import { getIpcClient } from "@/ipc/ipcClient";
+
+const { c, f, sz, sp, r, sh } = T;
+
+/** epoch-ms → "YYYY-MM-DD" (local), for the date inputs. */
+function tsToDay(ts: number): string {
+  const d = new Date(ts);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+/** "YYYY-MM-DD" → local midnight epoch ms. */
+function dayStartTs(day: string): number {
+  const [y, m, d] = day.split("-").map(Number);
+  return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+}
+/** "YYYY-MM-DD" → local midnight of the *next* day (exclusive window end). */
+function dayEndTs(day: string): number {
+  const [y, m, d] = day.split("-").map(Number);
+  return new Date(y, m - 1, d + 1, 0, 0, 0, 0).getTime();
+}
+
+interface ExportDone {
+  rowCount: number;
+  columns: number;
+  filePath: string;
+}
+
+/**
+ * Full-screen overlay page to export enriched raw counter rows (one row per
+ * cell/eNodeB per hour, with every joined counter column) to CSV, scoped to a
+ * chosen day range. Streams straight to disk in the main process.
+ */
+export function RawExportPage() {
+  const s = useAppStore();
+  const close = () => s.setRawExportOpen(false);
+
+  const hasCell = s.cellFiles.length > 0;
+  const hasEnodeb = s.enodebFiles.length > 0;
+  const bothSources = hasCell && hasEnodeb;
+
+  const [source, setSource] = useState<"cell" | "enodeb">(hasCell ? "cell" : "enodeb");
+
+  // Busy-hour export is offered only while the app is in Daily → Busy Hour mode.
+  // The reference KPI mirrors the sidebar selection (busyRefOf in the store).
+  const busyMode = s.granularity === "daily" && s.dailyMode === "busyHour";
+  const busyRef = useMemo(() => {
+    const byId = s.formulas.find((f) => f.kpi_id === s.busyHourKpiId);
+    if (byId) return byId;
+    const sel = s.formulas.filter((f) => s.selKPIs.includes(f.kpi_id));
+    return sel[0] ?? s.formulas[0] ?? null;
+  }, [s.formulas, s.busyHourKpiId, s.selKPIs]);
+  const [busyHourOnly, setBusyHourOnly] = useState(busyMode);
+  const useBusy = busyMode && busyHourOnly && !!busyRef;
+
+  // Default the day range to the parsed data extent.
+  const defStart = s.dataMinTs != null ? tsToDay(s.dataMinTs) : "";
+  const defEnd = s.dataMaxTs != null ? tsToDay(s.dataMaxTs) : "";
+  const [startDay, setStartDay] = useState(defStart);
+  const [endDay, setEndDay] = useState(defEnd);
+
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [rowsWritten, setRowsWritten] = useState(0);
+  const [done, setDone] = useState<ExportDone | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const dayCount = useMemo(() => {
+    if (!startDay || !endDay) return 0;
+    const ms = dayEndTs(endDay) - dayStartTs(startDay);
+    return ms > 0 ? Math.round(ms / 86_400_000) : 0;
+  }, [startDay, endDay]);
+
+  const counterCount = s.counterColumns.length;
+
+  const handleExport = async () => {
+    setErr(null);
+    setDone(null);
+    if (!s.parsed) {
+      setErr("No data parsed yet. Click Generate first.");
+      return;
+    }
+    if (!startDay || !endDay) {
+      setErr("Specify a day range (start & end).");
+      return;
+    }
+    const startTs = dayStartTs(startDay);
+    const endTs = dayEndTs(endDay);
+    if (endTs <= startTs) {
+      setErr("End day must be the same as or after the start day.");
+      return;
+    }
+
+    const ipc = getIpcClient();
+    const suffix = source === "cell" ? "cell" : "enodeb";
+    const busySuffix = useBusy ? "_busyhour" : "";
+    const save = await ipc.openSaveDialog({
+      title: "Save Raw Data CSV",
+      defaultPath: `raw_data_${suffix}${busySuffix}_${startDay}_${endDay}.csv`,
+      filters: [{ name: "CSV", extensions: ["csv"] }],
+    });
+    if (save.canceled || !save.filePath) return;
+
+    setBusy(true);
+    setProgress(0);
+    setRowsWritten(0);
+    try {
+      const res = await ipc.exportRaw(
+        {
+          startTs,
+          endTs,
+          source,
+          filePath: save.filePath,
+          busyHour: useBusy,
+          busyHourKpi: useBusy ? busyRef : null,
+        },
+        (p, written) => {
+          setProgress(p);
+          setRowsWritten(written);
+        }
+      );
+      setDone({ rowCount: res.rowCount, columns: res.columns, filePath: res.filePath });
+      s.log("info", `Raw data exported: ${res.rowCount.toLocaleString()} rows → ${res.filePath}`);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const label: React.CSSProperties = {
+    fontSize: sz.xs,
+    color: c.textMuted,
+    fontWeight: 600,
+    letterSpacing: "0.06em",
+    textTransform: "uppercase",
+    marginBottom: sp.sm,
+    display: "block",
+  };
+  const input: React.CSSProperties = {
+    fontFamily: f.sans,
+    fontSize: sz.sm,
+    color: c.text,
+    background: c.surface2,
+    border: `1px solid ${c.border}`,
+    borderRadius: r.md,
+    padding: "7px 10px",
+    outline: "none",
+  };
+
+  return (
+    <div
+      style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", backdropFilter: "blur(2px)" }}
+      onClick={busy ? undefined : close}
+    >
+      <div
+        style={{
+          background: c.surface,
+          borderRadius: r.xl,
+          border: `1px solid ${c.border}`,
+          boxShadow: sh.lg,
+          width: "640px",
+          maxWidth: "94vw",
+          maxHeight: "90vh",
+          overflow: "hidden",
+          display: "flex",
+          flexDirection: "column",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: `${sp.lg} ${sp.xl}`, borderBottom: `1px solid ${c.border}` }}>
+          <div>
+            <div style={{ fontSize: sz.lg, fontWeight: 600, color: c.text }}>Export Raw Data</div>
+            <div style={{ fontSize: sz.sm, color: c.textMuted }}>
+              {useBusy ? "Raw rows (busy hour/day)" : "Raw rows (hourly)"} + all joined counter/KPI columns → CSV
+            </div>
+          </div>
+          <button
+            onClick={close}
+            disabled={busy}
+            style={{ background: "none", border: "none", cursor: busy ? "not-allowed" : "pointer", color: c.textMuted, fontSize: "20px", padding: "4px 8px" }}
+          >
+            ×
+          </button>
+        </div>
+
+        <div style={{ flex: 1, overflowY: "auto", padding: sp.xl, display: "flex", flexDirection: "column", gap: sp.xl }}>
+          {!s.parsed ? (
+            <div style={{ fontSize: sz.sm, color: c.textSub, lineHeight: 1.6 }}>
+              No data yet. Upload counter files then click <strong style={{ color: c.text }}>Generate</strong> to
+              parse the data before exporting raw data.
+            </div>
+          ) : (
+            <>
+              {/* Source selector (only when both kinds of files are loaded) */}
+              {bothSources && (
+                <div>
+                  <label style={label}>Data Source</label>
+                  <div style={{ display: "flex", border: `1px solid ${c.border}`, borderRadius: r.lg, overflow: "hidden", background: c.surface2, width: "fit-content" }}>
+                    {([["cell", "Cell"], ["enodeb", "eNodeB"]] as const).map(([id, lbl]) => (
+                      <button
+                        key={id}
+                        onClick={() => setSource(id)}
+                        style={{
+                          padding: "6px 18px",
+                          border: "none",
+                          background: source === id ? c.surface : "transparent",
+                          color: source === id ? c.text : c.textMuted,
+                          fontFamily: f.sans,
+                          fontSize: sz.sm,
+                          fontWeight: source === id ? 600 : 400,
+                          cursor: "pointer",
+                          boxShadow: source === id ? sh.sm : "none",
+                        }}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Day range */}
+              <div>
+                <label style={label}>Day Range</label>
+                <div style={{ display: "flex", alignItems: "center", gap: sp.md }}>
+                  <input type="date" value={startDay} max={endDay || undefined} onChange={(e) => setStartDay(e.target.value)} style={input} />
+                  <span style={{ color: c.textMuted, fontSize: sz.sm }}>—</span>
+                  <input type="date" value={endDay} min={startDay || undefined} onChange={(e) => setEndDay(e.target.value)} style={input} />
+                  {dayCount > 0 && (
+                    <span style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}>
+                      {dayCount} days
+                    </span>
+                  )}
+                </div>
+                {s.dataMinTs != null && s.dataMaxTs != null && (
+                  <div style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono, marginTop: sp.sm }}>
+                    Data available: {tsToDay(s.dataMinTs)} — {tsToDay(s.dataMaxTs)}
+                  </div>
+                )}
+              </div>
+
+              {/* Busy-hour option (only in Daily → Busy Hour mode) */}
+              {busyMode && (
+                <div>
+                  <label style={label}>Granularity</label>
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: sp.md, cursor: busyRef ? "pointer" : "not-allowed", opacity: busyRef ? 1 : 0.6 }}>
+                    <input
+                      type="checkbox"
+                      checked={useBusy}
+                      disabled={!busyRef}
+                      onChange={(e) => setBusyHourOnly(e.target.checked)}
+                      style={{ marginTop: "3px", cursor: "inherit" }}
+                    />
+                    <span style={{ fontSize: sz.sm, color: c.textSub, lineHeight: 1.5 }}>
+                      <strong style={{ color: c.text }}>Busy hour only</strong> — one row per{" "}
+                      {source === "cell" ? "cell" : "eNodeB"} per day, at the day's peak hour
+                      {busyRef ? (
+                        <>
+                          {" "}of{" "}
+                          <span style={{ fontFamily: f.mono, color: c.text }}>{busyRef.display_name}</span>
+                        </>
+                      ) : (
+                        " (no reference KPI available)"
+                      )}
+                      .
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {/* Column summary */}
+              <div style={{ background: c.surface2, border: `1px solid ${c.border}`, borderRadius: r.lg, padding: sp.lg }}>
+                <div style={{ fontSize: sz.xs, color: c.textMuted, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: sp.sm }}>
+                  Exported columns
+                </div>
+                <div style={{ fontSize: sz.sm, color: c.textSub, lineHeight: 1.7 }}>
+                  <span style={{ fontFamily: f.mono, color: c.text }}>
+                    Datetime · Hour · {source === "cell" ? "CellName · eNodeB_ID · CI" : "eNodeB_ID · NE_Name"} · Cluster_1…5
+                  </span>
+                  <br />+ <strong style={{ color: c.text }}>{counterCount}</strong> counter/KPI columns
+                  {source === "cell" && s.enodebFiles.length > 0 && " (including inherited eNodeB counters)"}
+                  {useBusy && (
+                    <>
+                      <br />
+                      <span style={{ color: c.textMuted }}>
+                        <strong style={{ color: c.text }}>Hour</strong> = the day's busy hour (peak of{" "}
+                        {busyRef?.display_name}).
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {err && (
+                <div style={{ fontSize: sz.sm, color: c.neg, background: c.negBg, border: `1px solid ${c.negBdr}`, borderRadius: r.md, padding: sp.md }}>
+                  {err}
+                </div>
+              )}
+
+              {/* Progress */}
+              {busy && (
+                <div>
+                  <div style={{ height: "8px", background: c.surface2, borderRadius: r.full, overflow: "hidden" }}>
+                    <div style={{ height: "100%", width: `${progress}%`, background: c.accent, borderRadius: r.full, transition: "width 0.2s ease" }} />
+                  </div>
+                  <div style={{ fontSize: sz.xs, fontFamily: f.mono, color: c.textSub, marginTop: sp.sm }}>
+                    {progress}% — {rowsWritten.toLocaleString()} rows written…
+                  </div>
+                </div>
+              )}
+
+              {/* Result */}
+              {done && !busy && (
+                <div style={{ fontSize: sz.sm, color: c.pos, background: c.posBg, border: `1px solid ${c.posBdr}`, borderRadius: r.md, padding: sp.md, lineHeight: 1.6 }}>
+                  ✓ Successfully exported <strong>{done.rowCount.toLocaleString()}</strong> rows ×{" "}
+                  <strong>{done.columns}</strong> columns.
+                  <div style={{ fontSize: sz.xs, color: c.textSub, fontFamily: f.mono, marginTop: sp.xs, wordBreak: "break-all" }}>
+                    {done.filePath}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: sp.md, padding: `${sp.lg} ${sp.xl}`, borderTop: `1px solid ${c.border}` }}>
+          <button
+            onClick={close}
+            disabled={busy}
+            style={{ padding: "8px 18px", background: c.surface, border: `1px solid ${c.border}`, borderRadius: r.lg, fontFamily: f.sans, fontSize: sz.sm, color: c.textSub, cursor: busy ? "not-allowed" : "pointer" }}
+          >
+            Close
+          </button>
+          <button
+            onClick={() => void handleExport()}
+            disabled={busy || !s.parsed}
+            style={{
+              padding: "8px 20px",
+              background: busy || !s.parsed ? c.border2 : c.accent,
+              color: busy || !s.parsed ? c.textMuted : "white",
+              border: "none",
+              borderRadius: r.lg,
+              fontFamily: f.sans,
+              fontSize: sz.sm,
+              fontWeight: 600,
+              cursor: busy || !s.parsed ? "not-allowed" : "pointer",
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+            }}
+          >
+            <span style={{ fontSize: "12px" }}>↓</span> {busy ? "Exporting…" : "Export CSV"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,941 @@
+# PRD — KPI Monitoring Desktop (Electron + DuckDB)
+**Version**: 1.7.2
+**Last Updated**: 2026-06-28
+**Parent Project**: `cr-monitoring-web` (browser version)
+
+---
+
+## 1. Overview
+
+Versi desktop dari **KPI Monitoring Hourly** — alat komparasi KPI jaringan LTE/eNodeB yang
+semula berjalan sepenuhnya di browser (`cr-monitoring-web`). Versi ini memindahkan engine
+pemrosesan data dari **AlaSQL + Web Worker** ke **DuckDB berjalan di Electron main process**,
+yang menghasilkan agregasi hingga 100× lebih cepat berkat eksekusi kolumnar vektorisasi DuckDB.
+
+UI React/Zustand/Recharts diport hampir verbatim; perubahan hanya pada lapisan komunikasi
+(IPC menggantikan Web Worker) dan file picker (Electron native dialog).
+
+---
+
+## 2. Perbedaan Utama dari Versi Web
+
+| Aspek | Versi Web (`cr-monitoring-web`) | Versi Desktop (project ini) |
+|-------|--------------------------------|------------------------------|
+| Engine SQL | AlaSQL (interpreted JS) | **DuckDB** (vectorized, columnar) |
+| Parsing CSV | Papa Parse (streaming, browser) | DuckDB `read_csv_auto()` (Node.js) |
+| Thread separation | Web Worker | Electron **main process** |
+| Komunikasi | `postMessage` / `WorkerClient` | Electron **IPC** / `IpcClient` |
+| File pickup | `<input type="file">` (browser) | **Electron native dialog** |
+| File referensi | `File` object (browser blob) | **OS path string** (disk) |
+| Fast-path JS engine | `formulaCompiler.ts` | **Tidak ada** — DuckDB sudah cukup cepat |
+| Formula quoting | `autoBracketFormula` `[ ]` AlaSQL | `autoQuoteFormula` `" "` DuckDB |
+| Persistensi data counter | Tidak ada (in-memory) | **Tidak ada** (in-memory `:memory:`) |
+| Persistensi config | `localforage` (IndexedDB) | `localforage` (IndexedDB — sama) |
+| Alur Generate | Single phase | **Two-phase**: Generate → Calculate |
+
+---
+
+## 3. Arsitektur
+
+```
+Renderer Process (React + Vite)         Main Process (Node.js)
+───────────────────────────────         ─────────────────────────────────────
+Sidebar                                 electron/main.ts
+  ↓ native file dialog                    └─ dialog.showOpenDialog (IPC)
+  ↓ addCounterFilePath(type, name, path)  └─ kpi:readTextFile  (config CSV)
+                                          └─ kpi:writeTempFile (demo CSV)
+store.parseFiles()
+  ↓ ipc.parse({ cellFilePaths, ... })   electron/duckdb-handler.ts
+                                          └─ kpi:parse
+  ↑ progress events                          ├─ read_csv_auto(path)
+  ↑ ParseResult                              ├─ compound Cell string parse (Node)
+                                             ├─ timestamp parse + Cell List join
+appState = "ready"                           ├─ eNodeB → cell inheritance
+                                             └─ bulk INSERT → DuckDB in-memory
+store.calculate()
+  ↓ ipc.query({ kpis, before, after })   └─ kpi:query
+  ↑ progress events                          ├─ autoQuoteFormula ([ ] → " ")
+  ↑ QueryResult                              ├─ batched SELECT k0, k1... GROUP BY
+                                             ├─ overlay series (per-hour)
+appState = "results"                         └─ PERF_TIMING event
+```
+
+### IPC Channel Map
+
+| Channel | Direction | Handler | Keterangan |
+|---------|-----------|---------|------------|
+| `app:getVersion` | renderer→main | `main.ts` | `app.getVersion()` — versi dari `package.json` (ditampilkan di modal Design System, no hardcode) |
+| `kpi:openFileDialog` | renderer→main | `main.ts` | Electron `dialog.showOpenDialog` |
+| `kpi:openSaveDialog` | renderer→main | `main.ts` | Electron `dialog.showSaveDialog` (target Export Raw, §27) |
+| `kpi:readTextFile` | renderer→main | `main.ts` | Baca teks dari path (config CSV) |
+| `kpi:writeTempFile` | renderer→main | `main.ts` | Tulis string ke file temp (demo) |
+| `kpi:writeTextFile` | renderer→main | `main.ts` | Tulis teks ke path pilihan user (export CSV per-chart) |
+| `kpi:parse` | renderer→main | `duckdb-handler.ts` | Parse + enrich CSV → DuckDB tables |
+| `kpi:query` | renderer→main | `duckdb-handler.ts` | Agregasi Before/After + overlay (+ daily/busy-hour §28) |
+| `kpi:chartOverlay` | renderer→main | `duckdb-handler.ts` | Re-agregasi overlay per cluster |
+| `kpi:chartTimeline` | renderer→main | `duckdb-handler.ts` | Timeline agregat (hourly / daily 1 titik per hari §28) |
+| `kpi:chartDayCompare` | renderer→main | `duckdb-handler.ts` | Komparasi antar-jam: 1 garis per hari terpilih (§20) |
+| `kpi:exportRaw` | renderer→main | `duckdb-handler.ts` | Stream baris enriched (per jam) + counter → CSV di disk (§27) |
+| `kpi:parseProgress` | main→renderer | (event) | Progress per file (0–100) |
+| `kpi:queryProgress` | main→renderer | (event) | Progress agregasi (0–100 + stage) |
+| `kpi:exportProgress` | main→renderer | (event) | Progress export raw (0–100 + rowsWritten) |
+| `kpi:perfTiming` | main→renderer | (event) | Breakdown waktu per step (ms) |
+
+---
+
+## 4. Struktur File
+
+```
+cr-monitoring-desktop/
+├── electron/
+│   ├── main.ts              ← Electron entry point, window, IPC registration
+│   ├── preload.ts           ← contextBridge: eksposes window.electronAPI ke renderer
+│   └── duckdb-handler.ts    ← ENGINE: parse + query DuckDB (pengganti dataWorker.ts)
+│
+├── src/
+│   ├── components/          ← Diport as-is dari web (tidak ada perubahan logika)
+│   │   ├── ClusterFilterBar.tsx
+│   │   ├── DataTable.tsx
+│   │   ├── Header.tsx       ← DIMODIFIKASI (v1.6.0): tombol "Export Raw Data" (buka RawExportPage)
+│   │   ├── KPIChart.tsx     ← DIMODIFIKASI (v1.1.0): toggle dynamic Y-axis (Auto-fit/0-based)
+│   │   ├── RawExportPage.tsx ← BARU (v1.2.0/§27): overlay export raw rows → CSV (native save dialog)
+│   │   ├── Sidebar.tsx      ← DIMODIFIKASI: native file dialog + (v1.1.0) peringatan KPI counter hilang + (v1.6.0) dropdown operator agg per auto-KPI
+│   │   └── States.tsx       ← Sama + ReadyState baru (appState="ready")
+│   ├── design/
+│   │   └── tokens.ts        ← As-is
+│   ├── ipc/
+│   │   └── ipcClient.ts     ← BARU: pengganti workerClient.ts
+│   ├── store/
+│   │   └── useAppStore.ts   ← DIMODIFIKASI: IPC, dua-fase Generate/Calculate
+│   ├── types/
+│   │   └── index.ts         ← Domain types (Worker protocol dihapus)
+│   ├── utils/               ← Semua as-is kecuali csv.ts
+│   │   ├── cellParser.ts
+│   │   ├── configFiles.ts   ← DIMODIFIKASI (v1.6.0): autoKpiFormulas/aggSql/AGG_OPS (mode Raw-only, §26)
+│   │   ├── csv.ts           ← Diport tanpa Papa Parse (config CSV parser built-in)
+│   │   ├── demoData.ts
+│   │   ├── format.ts
+│   │   ├── kpiCoverage.ts   ← BARU (v1.1.0): deteksi counter formula KPI yang absen di CSV
+│   │   ├── timeRange.ts
+│   │   └── timestamp.ts
+│   ├── App.tsx
+│   ├── index.css
+│   └── main.tsx
+│
+├── index.html
+├── package.json
+├── vite.config.ts           ← vite-plugin-electron (spawn Electron saat `npm run dev`)
+├── tsconfig.json            ← Renderer (src/)
+├── tsconfig.electron.json   ← Main process (electron/)
+├── electron-builder.yml     ← Build config: NSIS installer Windows
+└── README.md
+```
+
+**File yang TIDAK ADA di project ini (dihapus dari web):**
+- `src/workers/dataWorker.ts` → digantikan `electron/duckdb-handler.ts`
+- `src/workers/workerClient.ts` → digantikan `src/ipc/ipcClient.ts`
+- `src/utils/formulaCompiler.ts` → tidak diperlukan (DuckDB native SQL)
+
+---
+
+## 5. Prerequisites & Setup
+
+> 📄 Untuk menjalankan/instal di **PC lain**, lihat **`SETUP.md`** (panduan langkah-demi-langkah:
+> skenario installer end-user vs. menjalankan dari source, prasyarat, & troubleshooting).
+
+### Prerequisite: C++ Toolchain (untuk build DuckDB native addon)
+
+`duckdb` adalah native Node.js addon yang harus dikompilasi untuk ABI Electron 31.
+
+**Windows:**
+1. Install **Visual Studio Build Tools** dengan workload **"Desktop development with C++"**
+   (MSVC + Windows SDK). VS Community 2026 sudah terinstall di mesin ini — tambahkan workload C++ via VS Installer.
+2. Install **Python 3** (diperlukan `node-gyp`)
+
+**macOS:** `xcode-select --install`
+
+**Linux:** `sudo apt install build-essential python3`
+
+> **⚠️ Toolchain untuk Visual Studio 2026 (MSVC v18) — wajib (v1.1.0):**
+> Build default GAGAL di mesin ber-VS 2026. Tiga akar masalah & solusinya (sudah diterapkan):
+> 1. **node-gyp lama (9.4.1)** hanya mengenali VS major 15/16/17 → "Could not find any Visual
+>    Studio installation". **Fix:** `node-gyp` di-upgrade ke **^12.3.0** (mengenali major 18 → 2026).
+> 2. **`@electron/rebuild` 3.6** membawa node-gyp 9.x sendiri (nested) → tetap gagal walau node-gyp
+>    hoisted sudah baru. **Fix:** `@electron/rebuild` di-upgrade ke **^4.0.4** (memakai node-gyp 12.x).
+> 3. **`fmt` bundled di `duckdb`** memakai `stdext::checked_array_iterator` yang DIHAPUS di MSVC
+>    baru → `error C2039`. **Fix:** patch guard di
+>    `node_modules/duckdb/.../third_party/fmt/include/fmt/format.h` (`#ifdef _SECURE_SCL` →
+>    `#if defined(_SECURE_SCL) && ... && _MSVC_STL_VERSION < 143`) agar pakai jalur pointer biasa.
+>
+> Patch fmt dijaga reproducible dengan [`patch-package`](https://www.npmjs.com/package/patch-package):
+> file diff ada di `patches/duckdb+1.4.4.patch` dan otomatis ter-apply via script
+> `"postinstall": "patch-package"` setiap `npm install` (apply patch TIDAK meng-compile,
+> jadi prinsip "`npm install` berhasil tanpa toolchain" tetap terjaga — kompilasi tetap lewat
+> `npm run rebuild` terpisah). Jika versi `duckdb` berubah, regen patch:
+> `npx patch-package duckdb --include 'format\.h$'`.
+
+### Setup
+
+```bash
+npm install
+npm run rebuild   # electron-rebuild -f -w duckdb  (wajib setelah npm install)
+```
+
+> `npm run rebuild` harus dijalankan setelah setiap `npm install` atau perubahan versi Electron.
+> Ini **sengaja bukan** `postinstall` hook — agar `npm install` tetap berhasil di mesin tanpa toolchain.
+> Kompilasi DuckDB penuh (~366 source) memakan **5–15 menit**.
+
+### Run & Build
+
+```bash
+npm run dev        # Vite dev server + Electron window (hot reload)
+npm run build:win  # vite build + electron-builder → NSIS installer di release/
+npm test           # Vitest unit tests (utils)
+```
+
+---
+
+## 6. Alur Aplikasi (Two-Phase)
+
+```
+Phase 1 — PARSE (store.parseFiles())
+┌─────────────────────────────────────────────────────┐
+│ appState: "empty" → "parsing" → "ready"             │
+│ Tombol: "Generate"                                  │
+│                                                     │
+│ 1. User pilih file CSV via native Electron dialog   │
+│ 2. addCounterFilePath() simpan path ke store        │
+│ 3. Klik "Generate" → parseFiles() dipanggil         │
+│ 4. IPC: kpi:parse (path string, bukan File object)  │
+│ 5. DuckDB main process:                             │
+│    - read_csv_auto(path, all_varchar=true)           │
+│    - Parse compound Cell string di Node.js           │
+│    - Join Cell List (enodeb_id + cell_id)           │
+│    - eNodeB → cell inheritance (per enodeb + hour)  │
+│    - Bulk INSERT ke cell_counters / enodeb_counters  │
+│ 6. Progress bar per file (kpi:parseProgress)        │
+│ 7. appState = "ready", auto-populate Before/After   │
+└─────────────────────────────────────────────────────┘
+
+Phase 2 — CALCULATE (store.calculate())
+┌─────────────────────────────────────────────────────┐
+│ appState: "ready"/"results" → "calculating" →       │
+│           "results"                                  │
+│ Tombol: "Calculate" (re-runnable tanpa re-parse)    │
+│                                                     │
+│ 1. User review/ubah Before/After range, Scope, KPI  │
+│ 2. Klik "Calculate" → calculate() dipanggil         │
+│ 3. IPC: kpi:query                                   │
+│ 4. DuckDB main process:                             │
+│    - autoQuoteFormula ([ ] → " ")                   │
+│    - SELECT k0,k1... GROUP BY entity (Before)       │
+│    - SELECT k0,k1... GROUP BY entity (After)        │
+│    - Per-hour series untuk overlay chart            │
+│    - buildClusterMap (entity → cluster)             │
+│ 5. Progress: 25/50/75/100% + stage label            │
+│ 6. PERF_TIMING di-emit (console.table di renderer)  │
+│ 7. appState = "results"                             │
+└─────────────────────────────────────────────────────┘
+```
+
+### State Machine `appState`
+
+```
+"empty"
+  → [klik Generate] → "parsing"
+      → [parse OK] → "ready"
+      → [parse error] → "error"
+
+"ready" / "results"
+  → [klik Calculate] → "calculating"
+      → [query OK] → "results"
+      → [query error] → "error"
+
+"empty" / "ready" / "results" / "error"
+  → [file counter baru / dihapus] → "empty" (parsed=false)
+```
+
+---
+
+## 7. DuckDB Schema (In-Memory)
+
+Tabel dibuat ulang setiap `kpi:parse` dipanggil (`resetDb()` — koneksi lama dibuang).
+
+```sql
+-- Dibuat dinamis berdasarkan kolom counter yang ada di CSV
+CREATE TABLE cell_counters (
+  ts             DOUBLE,   -- epoch ms
+  cell_name      VARCHAR,
+  cell_id        VARCHAR,
+  enodeb_id      VARCHAR,
+  enodeb_name    VARCHAR,
+  cell_type      VARCHAR,
+  cluster        VARCHAR,  -- cluster pertama dari Cell List
+  entity_cell    VARCHAR,  -- label untuk scope=cell
+  entity_enodeb  VARCHAR,  -- label untuk scope=enodeb
+  entity_cluster VARCHAR,  -- label untuk scope=cluster
+  -- Counter columns (dinamis, dari CSV header):
+  "counter_name_1"  DOUBLE,
+  "counter_name_N"  DOUBLE
+);
+
+CREATE TABLE enodeb_counters (
+  ts             DOUBLE,
+  enodeb_id      VARCHAR,
+  ne_name        VARCHAR,
+  cluster        VARCHAR,
+  entity_enodeb  VARCHAR,
+  entity_cluster VARCHAR,
+  "counter_name_1"  DOUBLE,
+  "counter_name_N"  DOUBLE
+);
+
+-- Hanya dibuat jika ada cell yang milik lebih dari 1 cluster
+CREATE TABLE cell_clusters (
+  enodeb_id  VARCHAR,
+  cell_id    VARCHAR,
+  cluster    VARCHAR
+);
+```
+
+### Query Pattern (kpi:query)
+
+```sql
+-- Contoh query Before/After per cluster (semua KPI dalam satu SELECT):
+SELECT
+  entity_cluster AS entity,
+  (SUM("avail_time") / NULLIF(SUM("total_time"), 0) * 100) AS k0,
+  (SUM("dl_prb_used") / NULLIF(SUM("dl_prb_avail"), 0) * 100) AS k1,
+  ...
+FROM cell_counters
+WHERE ts >= 1747440000000 AND ts < 1748476800000
+GROUP BY entity_cluster
+
+-- Multi-cluster JOIN (hanya jika HAS_MULTI_CLUSTER = true):
+FROM cell_counters co
+JOIN cell_clusters cc ON co.enodeb_id = cc.enodeb_id AND co.cell_id = cc.cell_id
+WHERE co.ts >= ... GROUP BY cc.cluster
+```
+
+---
+
+## 8. `autoQuoteFormula` — Formula Conversion
+
+Fungsi di `duckdb-handler.ts` yang mengkonversi formula dari format AlaSQL ke DuckDB.
+
+```
+Input  (AlaSQL style): SUM(avail_time) / SUM(total_time) * 100
+Output (DuckDB style): SUM("avail_time") / SUM("total_time") * 100
+
+Input  (AlaSQL bracket): SUM([L.Traffic.DL.PktDelay.Time.QCI.1 (ms)])
+Output (DuckDB quote):   SUM("L.Traffic.DL.PktDelay.Time.QCI.1 (ms)")
+```
+
+Aturan:
+1. `[col]` → `"col"` (AlaSQL square-bracket → DuckDB double-quote)
+2. Setiap nama kolom dari `state.counterColumns` yang mengandung spasi/titik/kurung
+   di-wrap dengan `"..."` jika belum ter-wrap
+3. **(v1.1.0) Fallback tokenizer** — quote setiap identifier ber-**titik** yang tersisa (mis.
+   counter yang dirujuk formula tapi TIDAK ada di `counterColumns`), termasuk suffix unit
+   ` (ms)`/` (None)` dan tanda hubung (`L.E-RAB...`). Tanpa ini DuckDB melempar
+   `Parser Error: syntax error` pada titik. Regex:
+   ```js
+   /"[^"]*"|[A-Za-z_][\w-]*(?:\.[\w-]+)+(?:\s+\([^)]*\))?/g
+   ```
+   Cabang `"[^"]*"` menelan span yang sudah ter-quote utuh (tak pernah dimasuki ulang); nama
+   fungsi SQL tak mengandung titik sehingga `sum(...)`/`nullif(...)` aman.
+
+> **Catatan:** fallback ini hanya mencegah syntax error. Jika counter benar-benar tak ada di
+> data, KPI akan beragregasi kosong → lihat **§18 KPI Coverage** untuk deteksi & peringatan dini.
+
+---
+
+## 9. `electron/duckdb-handler.ts` — Fungsi Kunci
+
+| Fungsi | Deskripsi |
+|--------|-----------|
+| `resetDb()` | Buat ulang koneksi DuckDB in-memory (dipanggil di awal setiap parse) |
+| `getConn()` | Ambil koneksi aktif (lazy-init jika null) |
+| `allP(c, sql, params)` | Promise wrapper untuk `conn.all()` (SELECT) |
+| `execP(c, sql)` | Promise wrapper untuk `conn.exec()` (DDL/DML) |
+| `readCsv(c, filePath)` | Baca CSV via DuckDB `read_csv_auto()` dengan `all_varchar=true` |
+| `parseCompoundCell(value)` | Parse compound string Ericsson Cell → `{cell_name, cell_id, enodeb_id, ...}` |
+| `resolveCell(row, lower, neName)` | Resolve Cell dari compound string atau kolom terpisah (fallback) |
+| `autoQuoteFormula(formula, cols)` | Convert formula AlaSQL → DuckDB, auto-quote nama kolom spesial |
+| `buildCellListIndex(cellList)` | Build 4 Map lookup (byCompound, byCellId, byEnodebId, byNeName) |
+| `createTable(c, table, columns)` | DDL: DROP IF EXISTS + CREATE TABLE dengan kolom dinamis |
+| `insertRows(c, table, columns, rows)` | Bulk INSERT — (v1.1.0) chunk besar `~16000/C` param + dibungkus 1 `BEGIN/COMMIT` (dulu `~900/C` + auto-commit per statement) |
+| `buildCtx(scope, cluster)` | Resolusi `FROM`, `tsCol`, `clusterCol`, `entityCol` per scope |
+| `whereClause(ctx, win, cluster, scope, scopeSel)` | Build WHERE dengan window + filter |
+| `aggregateEntity(c, ..., tsFilter?)` | Agregasi per-entity untuk satu window (Before/After); `tsFilter` membatasi ke jam busy-hour (§28) |
+| `aggregateHour(c, ..., tsFilter?)` | Agregasi per-jam (global scope-wide) untuk overlay series; `tsFilter` opsional (§28) |
+| `aggregateGlobalWindow(c, ..., tsFilter?)` | (v1.7.0) Satu nilai scope-wide per KPI untuk window (GROUP BY nothing) — dipakai chart Timeline daily (§28) |
+| `busyHoursForWindow(c, ..., refKpi, win)` | (v1.7.0) Per hari lokal di `win`, argmax KPI acuan (global, MAX) → daftar `ts` peak/hari (§28) |
+| `buildOverlaySeries(c, ...)` | Combine Before + After per-jam → `OverlaySeriesMap` |
+| `buildClusterMap(c, scope)` | Entity → cluster mapping via DISTINCT query |
+| `enrichCellFile` / `enrichEnodebFile` | Read+enrich SATU CSV → `FileParse` (rows+counter+clusterContribs), tanpa side-effect global (cacheable) |
+| `getFileParse(c, kind, path, …)` | Ambil hasil parse file dari **cache** (path+mtime+size, gate by Cell List sig) atau enrich baru (§24) |
+| `handleParse(event, req)` | IPC handler `kpi:parse` — per-file cache → combine (merge rows + cluster + inheritance) → insert |
+| `handleQuery(event, req)` | IPC handler `kpi:query` — Before/After agg + overlay + PERF_TIMING; (v1.7.0) busy-hour filter via `granularity`/`dailyMode`/`busyHourKpi` (§28) |
+| `handleChartOverlay(event, req)` | IPC handler `kpi:chartOverlay` — re-compute overlay per cluster |
+| `handleChartTimeline(event, req)` | IPC handler `kpi:chartTimeline` — garis agregat per-jam; (v1.7.0) daily → 1 titik/hari (Normal/Busy Hour) (§28) |
+| `handleChartDayCompare(event, req)` | IPC handler `kpi:chartDayCompare` — reuse `aggregateHour` per hari, lipat ke sumbu 0–23 (§20) |
+| `handleExportRaw(event, req)` | IPC handler `kpi:exportRaw` — stream baris enriched (per jam) + `Cluster_1..N` + counter → CSV via `fs.createWriteStream` (chunk 2000 baris, emit `kpi:exportProgress`) (§27) |
+| `registerDuckDBHandlers()` | Register semua `ipcMain.handle` (dipanggil dari `main.ts`) |
+
+### Module State (persisten antar IPC call)
+
+```typescript
+const state = {
+  hasCell: boolean,                       // ada cell_counters?
+  hasEnodeb: boolean,                     // ada enodeb_counters?
+  hasMultiCluster: boolean,               // ada cell yang milik >1 cluster?
+  counterColumns: string[],               // semua nama kolom counter (untuk autoQuoteFormula)
+  // (v1.6.0) Dukungan Export Raw (§27) — cell_counters hanya simpan cluster
+  // PERTAMA, jadi export butuh daftar lengkap untuk kolom Cluster_1..N:
+  cellTableCounters: string[],            // counter columns tabel cell_counters
+  enodebTableCounters: string[],          // counter columns tabel enodeb_counters
+  cellClusterMap: Map<string, string[]>,  // `${enodeb_id}|${cell_id}` → semua cluster
+  enodebClusterMap: Map<string, string[]>,// `${enodeb_id}` → semua cluster
+  maxClusterCols: number,                 // jumlah kolom Cluster_N (clamp 1..5)
+}
+```
+
+`state` dan `conn` di-reset setiap `kpi:parse` (`resetDb()`). Antara `kpi:parse` dan
+`kpi:query` / `kpi:chartOverlay` / `kpi:chartTimeline` / `kpi:chartDayCompare` / `kpi:exportRaw`,
+data tetap di DuckDB in-memory.
+
+---
+
+## 10. `src/store/useAppStore.ts` — Perbedaan dari Versi Web
+
+### Tipe yang Berubah
+
+```typescript
+// Versi web: File object (browser)
+cellFiles: { name: string; file: File }[]
+
+// Versi desktop: path string (OS)
+cellFiles: { name: string; filePath: string }[]
+```
+
+### Actions yang Berubah / Baru
+
+| Action | Web | Desktop |
+|--------|-----|---------|
+| `uploadFile(type, file, index?)` | Ada | **Dihapus** |
+| `addCounterFilePath(type, name, filePath)` | — | **Baru** (append file path) |
+| `removeCounterFile(type, index?)` | — | **Baru** (gantikan uploadFile null) |
+| `loadConfigFile(type, name, filePath)` | — | **Baru** (baca teks via IPC) |
+| `removeConfigFile(type)` | — | **Baru** — (v1.6.0) drop Formula → fallback ke auto-KPI (§26) |
+| `generate()` | Ada (single phase) | **Dihapus** |
+| `parseFiles()` | — | **Baru** (Phase 1) — (v1.6.0) tanpa Formula file → `autoKpiFormulas` (§26) |
+| `calculate()` | — | **Baru** (Phase 2) |
+| `setKpiAgg(kpiId, agg)` | — | **Baru** (v1.6.0) — ganti operator AVG/SUM/MAX/MIN satu auto-KPI (§26) |
+| `setRawExportOpen(open)` | — | **Baru** (v1.6.0) — buka/tutup overlay Export Raw (§27) |
+| `setGranularity/setDailyMode/setBusyHourKpi` | — | **Baru** (v1.7.0) — toggle Hourly/Daily, Normal/Busy Hour, KPI acuan; auto re-Calculate saat results (§28) |
+| `loadDemo()` | Ada | **Diupdate** (tulis temp file, lalu parseFiles+calculate) |
+
+### `AppState` yang Berubah
+
+```typescript
+// Versi web:
+type AppState = "empty" | "loading" | "error" | "results"
+
+// Versi desktop:
+type AppState = "empty" | "parsing" | "ready" | "calculating" | "results" | "error"
+```
+
+---
+
+## 11. `src/ipc/ipcClient.ts` — Pengganti `workerClient.ts`
+
+Interface-nya dibuat semirip mungkin dengan `WorkerClient` agar store tidak banyak berubah.
+
+```typescript
+// Dulu (workerClient):
+const client = getWorkerClient()
+await client.parse({ cellFiles: File[], ... }, onProgress)
+
+// Sekarang (ipcClient):
+const ipc = getIpcClient()
+await ipc.parse({ cellFilePaths: string[], ... }, onProgress)
+// Perbedaan: cellFiles (File[]) → cellFilePaths (string[])
+```
+
+Methods:
+- `ipc.parse(params, onProgress?)` → `ParseResult`
+- `ipc.query(params, onProgress?)` → `QueryResult`
+- `ipc.chartOverlay(params)` → `{ overlaySeries }`
+- `ipc.chartTimeline(params)` → `{ timelineData }`
+- `ipc.chartDayCompare(params)` → `{ dayCompareData }`
+- `ipc.exportRaw(params, onProgress?)` → `ExportRawResult` *(v1.6.0, §27)*
+- `ipc.openFileDialog(options)` → `{ canceled, filePaths }`
+- `ipc.openSaveDialog(options)` → `{ canceled, filePath? }` *(v1.6.0)*
+- `ipc.readTextFile(filePath)` → `string`
+- `ipc.writeTempFile(name, content)` → `string` (path)
+- `ipc.writeTextFile(filePath, content)` → `string` (path) *(v1.6.0, export CSV per-chart)*
+
+---
+
+## 12. Format Data CSV (sama dengan versi web)
+
+### Timestamp
+`M/D/YYYY H:MM:SS AM/PM` — contoh: `5/24/2026  12:00:00 AM`
+
+### Kolom `Cell` (Compound String Ericsson)
+```
+eNodeB Function Name=E_GRT034M41_MEKARMUKTI, Local Cell ID=53, Cell Name=..., eNodeB ID=155034, Cell FDD TDD indication=CELL_FDD
+```
+Fields yang diekstrak: `cell_name`, `cell_id`, `enodeb_id`, `enodeb_name`, `cell_type`
+
+### File Formula KPI (CSV)
+| Kolom | Deskripsi |
+|-------|-----------|
+| `KPI Name` | Nama KPI di UI |
+| `SQL Formula` | Ekspresi SQL (SUM, AVG, dll) menggunakan nama kolom counter |
+| `Direction` | `UP` (higher is better) atau `DOWN` (lower is better) |
+
+Formula boleh menggunakan gaya AlaSQL `[nama kolom]` — akan dikonversi otomatis ke `"nama kolom"` oleh `autoQuoteFormula`.
+
+### Join Keys
+- **Cell ↔ Cell List**: `enodeb_id + cell_id` (kunci majemuk — `cell_id` tidak unik secara global)
+- **eNodeB → Cell**: `enodeb_id` (atau `ne_name`) + `floorToHour(ts)`
+
+---
+
+## 13. PERF_TIMING — Diagnosa Performa
+
+Setelah setiap `kpi:query`, event `kpi:perfTiming` dikirim ke renderer dan di-log ke DevTools Console.
+
+```
+[KPI Generate] PERF_TIMING: { ... }
+┌────────────────┬──────────┐
+│ aggBefore      │ ?? ms    │  ← Before period aggregation
+│ aggAfter       │ ?? ms    │  ← After period aggregation
+│ buildTable     │ ?? ms    │  ← Build table rows
+│ overlay        │ ?? ms    │  ← Chart overlay series
+│ clusterMap     │ ?? ms    │  ← Entity→cluster mapping
+│ total          │ ?? ms    │
+└────────────────┴──────────┘
+```
+
+Untuk melihat timing: buka DevTools (`Ctrl+Shift+I` di Electron window, atau dari menu `View`).
+
+---
+
+## 14. Performa vs Versi Web
+
+Keunggulan DuckDB untuk workload ini:
+- **Columnar storage**: `SUM(col_A)` hanya membaca satu kolom, bukan seluruh row
+- **Vectorized execution**: batch SIMD processing, bukan per-row JS loop
+- **Native binary**: tidak ada interpretasi runtime seperti AlaSQL
+- **No WASM overhead**: berjalan sebagai native Node.js addon, bukan WebAssembly
+
+Untuk dataset 437k baris dengan ~200 counter columns dan 15 KPI:
+- Agregasi Before + After + Overlay diperkirakan **< 500ms** (vs > 1 detik di versi web)
+- Penghematan terbesar di scope `cluster` (JOIN dihindari jika `HAS_MULTI_CLUSTER = false`)
+
+---
+
+## 15. Build Installer Windows
+
+```bash
+npm run build:win
+# Output: release/KPI Monitor Setup X.X.X.exe (NSIS installer)
+```
+
+Sebelum build, siapkan:
+- `public/icon.ico` — ikon aplikasi Windows (wajib untuk installer)
+- `public/icon.icns` — untuk macOS (opsional)
+- `public/icon.png` — untuk Linux (opsional)
+
+---
+
+## 16. Tech Stack
+
+| Layer | Library | Alasan |
+|-------|---------|--------|
+| Desktop framework | Electron 31 | Wrap React/Vite sebagai desktop app |
+| SQL Engine | DuckDB (native Node) | Columnar, vectorized, full SQL |
+| Renderer | React 18 + TypeScript | Sama dengan versi web |
+| Styling | Tailwind CSS + CSS variables | Port as-is |
+| Charts | Recharts | Port as-is |
+| State | Zustand 5 | Port as-is |
+| Config cache | localforage | IndexedDB di renderer (Cell List, Formula) |
+| Build tool | Vite + vite-plugin-electron | Dev HMR + Electron spawn |
+| Packager | electron-builder | NSIS installer |
+| Testing | Vitest | Unit test utils |
+
+---
+
+## 17. Changelog
+
+| Versi | Tanggal | Perubahan |
+|-------|---------|-----------|
+| 1.0.0 | 2026-06-05 | Port awal dari `cr-monitoring-web` v1.3.1. Engine: DuckDB menggantikan AlaSQL + Papa Parse. Komunikasi: Electron IPC menggantikan Web Worker. Alur dua-fase (Generate → Calculate). `autoQuoteFormula` untuk formula compatibility. |
+| 1.1.0 | 2026-06-05 | **Build (VS 2026):** upgrade `node-gyp`→^12.3.0 & `@electron/rebuild`→^4.0.4, patch `fmt/format.h` (lihat §5). **Perf parse:** `insertRows` pakai 1 transaksi + chunk `~16000/C` (dari `~900/C`); loop enrichment precompute kolom counter per file (hapus ~87 juta `toLowerCase`). **Fix `autoQuoteFormula`:** fallback tokenizer untuk identifier ber-titik + hyphen + suffix unit (§8). **Chart:** toggle dynamic Y-axis Auto-fit/0-based (§19). **KPI Coverage:** deteksi & peringatan dini KPI yang counter-nya absen di CSV + opsi keluarkan dari agregasi (§18). |
+| 1.2.0 | 2026-06-19 | **Chart mode "Day Compare" (§20):** komparasi antar-jam (sumbu 0–23) dengan 1 garis per hari terpilih, multi-pilih hari, untuk satu KPI per panel. Reuse multi-panel Add Chart + filter cluster/scope + toggle Y-axis. Channel/handler baru `kpi:chartDayCompare`. **Outside Cluster (§21):** keanggotaan cluster kini **exact match** (cell: eNodeB ID + Local Cell ID; eNodeB file: eNodeB ID / NE Name). Cell/eNodeB di luar Cell List → bucket agregasi `outside cluster` & kolom Export Raw `Outside Cluster 1..N`. Fallback by-Local-Cell-ID (tak unik global) dihapus. **Chart layout (§22):** toggle **1/2 kolom** + tiap chart jadi **kartu yang bisa di-resize bebas** (tarik sudut kanan-bawah = lebar+tinggi, klik-ganda = reset). **B/A Timeline (§23):** mode "B/A Overlay" diganti **"B/A Timeline"** — satu garis agregat kontinu + pita latar Before (tint A)/After (tint B) + garis batas. |
+| 1.3.0 | 2026-06-19 | **Konsolidasi 2 mode chart (§23):** mode "B/A Timeline" terpisah dihapus; framing B/A (pita Before/After + garis batas) dilebur ke dalam **Timeline**. Toggle chart kini hanya **Timeline** & **Day Compare**. Pipeline `overlay` dipertahankan untuk StatPill ringkasan B/A. **Tabel:** sub-baris satuan KPI di `DataTable` dihilangkan. |
+| 1.3.1 | 2026-06-19 | **Timeline = garis agregat ber-warna periode (§23):** `handleChartTimeline` kini agregat (reuse `aggregateHour`, satu dataset) bukan per-entity. **Warna garis** berubah mengikuti range **Before/After dari sidebar** — gradient stroke (chartA/chartB/netral) dengan hard-stop di tepi jendela; update live saat range sidebar diubah. |
+| 1.3.2 | 2026-06-19 | **Parse inkremental / per-file cache (§24):** `handleParse` tak lagi membaca+enrich SEMUA file tiap re-parse. Hasil enrichment di-cache per-file (key: path + mtime + size, di-gate oleh signature Cell List); file yang tak berubah dipakai dari cache saat file lain di-upload ulang. |
+| 1.4.0 | 2026-06-19 | **Rilis distribusi:** kontak support `adhy.permana05@gmail.com` (footer sidebar + section About di modal Design System). **Icon statistik** baru di `public/icon.ico`/`.png` (256×256, dihasilkan `scripts/gen-icon.cjs` tanpa dependency). Versi disinkronkan `1.1.0`→`1.4.0`. Build NSIS: `release/KPI Monitor Setup 1.4.0.exe`. |
+| 1.5.0 | 2026-06-20 | **Multi-RAT (4G/5G/2G) (§25):** Cell KPI CSV kini mengenali sistem per-file dari kolom identitas — `Cell` (4G), `NRDUCELL` (5G), `GCELL` (2G) — dan mengekstrak `cell_name`/`enodeb_id`/`cell_id` sesuai format masing-masing. Join ke Cell List tetap `enodeb_id + cell_id` (5G: `gNodeB ID` + `Cell ID`; 2G: kolom `LAC` + `CI`). `resolveCell` jadi system-aware (`detectSystem`, `parseNrCell`, `parse2gCellName`); `NON_COUNTER` menambah `nrducell`/`gcell`/`lac`/`ci`. |
+| 1.7.1 | 2026-06-28 | **Jumlah cell unik per cluster (Scope list):** daftar **Clusters** di Scope kini menampilkan badge jumlah **cell unik** tiap cluster (cell yang benar-benar ada di data). `handleParse` mengembalikan `clusterCellCounts` (query `COUNT(DISTINCT entity_cell)` per cluster — via JOIN `cell_clusters` saat multi-cluster, agar cell di >1 cluster dihitung di tiap cluster). Store: state `clusterCellCounts`. `MultiSelect` menerima prop opsional `counts` (badge per opsi). |
+| 1.7.0 | 2026-06-28 | **Granularity Hourly/Daily + Busy Hour (§28):** toggle sidebar **Hourly↔Daily**; saat Daily ada sub-mode **Normal**/**Busy Hour** + dropdown **KPI acuan**. Date picker B/A jadi level-hari saat Daily. **Busy hour = network busy hour global per hari** (satu jam/hari memaksimalkan KPI acuan, MAX, agregat scope-wide) → semua agregasi (tabel B/A + chart) dibatasi ke jam itu. Tabel tetap Before/After per entitas; chart Timeline x-axis jadi per-hari (1 titik/hari). Engine: `busyHoursForWindow`, `aggregateGlobalWindow`, `tsFilter` di `aggregateEntity`/`aggregateHour`/`whereClause`, `handleQuery`/`handleChartTimeline` diperluas (payload `granularity`/`dailyMode`/`busyHourKpi`). Store: `granularity`/`dailyMode`/`busyHourKpiId` + `setGranularity`/`setDailyMode`/`setBusyHourKpi` (toggle saat results → auto re-Calculate). |
+| 1.6.0 | 2026-06-28 | **Mode Raw-only / Auto-KPI (§26):** Formula file kini **opsional**. Tanpanya, `autoKpiFormulas` mensintesis **satu KPI per kolom counter** (operator default `AVG`, dapat diganti per-KPI ke `SUM`/`MAX`/`MIN` via dropdown sidebar → `setKpiAgg`/`aggSql`); 15 KPI pertama auto-terpilih. Drop Formula file saat data sudah ter-parse → rebuild auto-KPI in-place (operator user dipertahankan via `prevAggOf`). Tipe `AggOp` + field `auto`/`counter`/`agg` di `KpiFormula`. **Dokumentasi Export Raw (§27):** fitur `RawExportPage`/`handleExportRaw` (sudah ada sejak era v1.2.0/§21, lihat kolom `Outside Cluster 1..N`) kini terdokumentasi lengkap — channel `kpi:exportRaw`/`kpi:exportProgress`/`kpi:openSaveDialog`/`kpi:writeTextFile` (§3), `state` fields `cellTableCounters`/`enodebTableCounters`/`cellClusterMap`/`enodebClusterMap`/`maxClusterCols` (§9). **Versi UI dinamis:** `package.json` di-bump `1.5.0`→`1.6.0`; modal Design System tak lagi hardcode `v1.0` — membaca versi via channel baru `app:getVersion` (`app.getVersion()`). |
+| 1.7.2 | 2026-06-28 | **Export Raw — versi Busy Hour (§27):** saat app dalam mode **Daily → Busy Hour** (§28), `RawExportPage` menampilkan opsi **"Busy hour only"** → export **1 baris per cell/eNodeB per hari** pada **network busy hour** hari itu (kolom `Hour` = jam peak); kolom lain identik dengan export full-hourly. KPI acuan mirror `busyRefOf` store. `handleExportRaw` menerima `busyHour`/`busyHourKpi` → reuse `busyHoursForWindow` (global/hari, MAX; `scope='all'` cell, `'enodeb'` eNodeB) lalu `AND ts IN (...)` di WHERE (kosong → `1 = 0`). Nama file dapat suffix `_busyhour`. Tipe diperluas: `ExportRawParams`/`ExportRawReq`. |
+
+---
+
+## 18. KPI Coverage Validation — Counter Hilang (v1.1.0)
+
+Memvalidasi bahwa setiap formula KPI punya data counter di CSV yang sudah di-parse.
+Terdeteksi **SEBELUM tombol Calculate** karena `state.counterColumns` sudah terisi sejak fase Parse.
+
+**File:** `src/utils/kpiCoverage.ts`
+
+| Fungsi | Deskripsi |
+|--------|-----------|
+| `extractCounterRefs(sqlFormula)` | Ekstrak semua referensi counter dari formula: `[bracket]`, `"quote"`, nama ber-titik (+ suffix unit, hyphen `L.E-RAB`), dan identifier polos non-fungsi (mis. `avail_time`). Mirror logika `autoQuoteFormula`. |
+| `missingCounters(sqlFormula, counterColumns)` | Referensi counter yang **tidak ada** di `counterColumns` (cocok **persis** — case & unit sensitif, sama seperti DuckDB). |
+| `kpiMissingMap(formulas, counterColumns)` | Peta `kpi_id → counter hilang[]`, hanya untuk KPI yang punya ≥1 counter hilang. |
+
+**UI (`Sidebar.tsx` → `KPIPanel`):**
+- **Banner peringatan** di atas daftar KPI: "_N KPI terpilih tidak punya data counter — hasilnya akan kosong_" + tombol **"Keluarkan N KPI dari agregasi"** (deselect semua sekaligus).
+- **Per-baris KPI bermasalah**: ikon ⚠ + tooltip daftar counter hilang, baris ter-tint merah (`negBg`),
+  subteks "_N counter hilang: …_", dan tombol **"keluarkan"** untuk men-take-out KPI itu saja.
+- Aktif hanya saat `parsed === true` dan `counterColumns.length > 0`.
+
+**Store (`useAppStore.ts` → `calculate()`):** sebagai fallback record-keeping, mem-`log("warning", …)`
+tiap KPI terpilih yang counter-nya hilang sebelum mengirim `kpi:query` (tidak memblokir Calculate —
+user boleh tetap menjalankannya; KPI kosong otomatis ter-skip di `buildTable`).
+
+---
+
+## 19. Dynamic Y-Axis pada Chart (v1.1.0)
+
+**File:** `src/components/KPIChart.tsx`
+
+Toggle global di toolbar chart: **`Y: Auto-fit`** ↔ **`Y: 0-based`** (default **Auto-fit**), berlaku
+untuk semua mode chart (Timeline & Day Compare).
+
+- **Auto-fit**: zoom sumbu Y ke min/max data + padding ~10%, lalu dibulatkan ke step "rapi"
+  (1/2/5 × 10ⁿ) via `niceDomain()` agar tick terbaca. Berguna untuk KPI nilai rapat (mis.
+  availability 98–99% → domain `[98, 100]`, bukan garis datar di skala 0–100).
+- **0-based**: `[0, "auto"]` (perilaku lama).
+- Unit `%` di-clamp agar batas bawah tak < 0; `allowDataOverflow` dipasang agar domain dihormati.
+- Helper: `yDomainOf(fit, unit, ...series)` + `niceDomain(min, max)`. State `yFit` lokal di `KPIChart`
+  (global antar panel, reset tiap sesi — belum dipersist).
+
+---
+
+## 20. Chart Mode "Day Compare" — Komparasi Antar-Jam per Hari (v1.2.0)
+
+Salah satu dari **2 mode chart** (bersama **Timeline**, lihat §23) via toggle `ChartModeToggle`.
+Menampilkan, untuk **satu KPI per panel**, perbandingan **antar-jam** di mana **setiap hari terpilih**
+menjadi satu garis pada sumbu-X jam-per-hari (`00:00`–`23:00`, 0–24). Ikut semua infrastruktur chart
+yang ada: multi-panel **Add Chart**, **filter cluster** (`ClusterFilterBar` → `activeCluster`),
+**scope filter**, dan **toggle Y-axis** (§19).
+
+**Pemilihan hari:** multi-pilih individual (boleh tidak berurutan) via `DaysPicker` (popover checkbox).
+Daftar hari tersedia di-enumerasi dari rentang data `[dataMinTs, dataMaxTs]`. Default `selDays` saat
+`calculate()`: hari dari `beforeRange.start` & `afterRange.start` (selaras dengan komparasi B/A).
+
+**Alur data:**
+```
+KPIChart (DaysPicker / cluster chip / Add Chart / ganti KPI panel)
+  → store.refreshDayCompare()
+      → ipc.chartDayCompare({ kpis, scopeFilter, scopeSel, cluster, days[] })
+          → handleChartDayCompare (per hari: aggregateHour → lipat ts ke hour-of-day 0–23)
+      ← dayCompareDataMap: Record<kpiId, DayCompareData>
+  → DayCompareChart (LineChart, 1 Line per hari, palette CHART_PALETTE)
+```
+
+**Catatan implementasi:**
+- Backend me-**reuse `aggregateHour`** per window hari (`[dayStart, dayEnd)` lokal, DST-safe via
+  `dayEndOf`), lalu memetakan tiap `ts` ke `new Date(ts).getHours()`. Asumsi data **hourly**
+  (satu baris/jam) — sama seperti seluruh app; jika ada >1 ts per (hari, jam) maka "last wins".
+- Filtering cluster/scope **identik** dengan overlay (lewat `buildCtx`/`whereClause`), jadi hasilnya
+  konsisten dengan B/A Overlay untuk window yang sama.
+- Helper waktu baru di `src/utils/timeRange.ts`: `dayStartOf`, `dayEndOf`, `dayLabel`, `enumerateDays`.
+- State store baru: `selDays: number[]` (day-start epoch-ms) + `dayCompareDataMap` + action `setSelDays`.
+- Tipe baru: `DayCompareData` / `DayCompareDataMap` (`src/types/index.ts`).
+
+---
+
+## 21. Cluster Membership Exact-Match & "Outside Cluster" (v1.2.0)
+
+**File:** `electron/duckdb-handler.ts` (`handleParse`, `buildCellListIndex`, `handleExportRaw`).
+
+**Masalah lama:** `lookupClusters` memakai rantai fallback `byCompound → byCellId → byEnodebId →
+byNeName → rowCluster`. Karena **Local Cell ID tidak unik secara global**, cell yang **tidak ada
+di Cell List** ikut "nyangkut" ke cluster milik cell lain ber-`cell_id` sama (atau diwariskan dari
+cell sebelah pada eNodeB yang sama). Akibatnya kolom `Cluster_1..N` di Export Raw & agregasi KPI
+salah mengelompokkan cell di luar cluster.
+
+**Perilaku baru — keanggotaan cluster = exact match:**
+
+| Sumber | Kunci match (saat Cell List dimuat) | Tidak cocok → |
+|--------|--------------------------------------|----------------|
+| File **Cell** | `byCompound` = `eNodeB ID + Local Cell ID` **persis** | `outside cluster` |
+| File **eNodeB** | `byEnodebId` (eNodeB ID) / `byNeName` (NE Name) | `outside cluster` |
+
+- Fallback `byCellId` (per Local Cell ID) **dihapus** dari `buildCellListIndex`. `lookupClusters` juga
+  dihapus (logika di-inline di `handleParse`).
+- Kolom `cluster` CSV counter (`rowCluster`) hanya dipakai bila **tidak ada Cell List** sama sekali.
+- Konstanta `OUTSIDE_CLUSTER = 'outside cluster'`.
+
+**Dampak (sesuai pilihan: berlaku di Export Raw + agregasi KPI):**
+- **Agregasi/Chart KPI:** cell/eNodeB outside → `entity_cluster = 'outside cluster'` (satu bucket),
+  muncul sebagai chip di `ClusterFilterBar` & baris di tabel KPI. Karena diberi cluster `outside
+  cluster` via `addCellCluster`, ia juga ikut path JOIN `cell_clusters` saat `hasMultiCluster`.
+- **Export Raw Data:** entity outside → **semua** kolom `Cluster_1..N` diisi `Outside Cluster 1`,
+  `Outside Cluster 2`, … (`handleExportRaw`, dideteksi via `cls === [OUTSIDE_CLUSTER]`).
+
+> **⚠️ Implikasi:** jika Cell List Anda mendefinisikan cluster **hanya di level eNodeB** (baris tanpa
+> Local Cell ID spesifik), cell-cell pada eNodeB itu kini menjadi `outside cluster` karena tak ada
+> pasangan `eNodeB ID + Local Cell ID` yang persis. Cell List harus mencantumkan tiap cell secara
+> eksplisit agar masuk cluster. (Trade-off yang dipilih demi menghentikan absorpsi keliru.)
+
+---
+
+## 22. Chart Layout — Kolom & Resize Kartu (v1.2.0)
+
+**File:** `src/components/KPIChart.tsx` (semua state lokal di komponen, **session-local** seperti `yFit` — belum dipersist).
+
+**Toolbar:**
+- **`ColumnsToggle`** — `1 Kolom` ↔ `2 Kolom` (default `1`). State `cols: 1 | 2`. Mengatur lebar default
+  panel yang **belum** di-resize: 1-kolom → `flex: 1 1 100%`; 2-kolom → `flex: 1 1 calc(50% - 6px)`.
+
+**Resize kartu (bebas 2 arah):**
+- Tiap panel kini **kartu** (`border` + `borderRadius`) di kontainer `flex-wrap` (`alignItems/alignContent:
+  flex-start`, `gap: PANEL_GAP`).
+- Handle `◢` di **sudut kanan-bawah**; `onPointerDown` membaca `getBoundingClientRect()` sebagai titik
+  awal lalu memasang listener `pointermove`/`pointerup` di `window` (tahan walau pointer keluar handle).
+- Hasil disimpan di `sizes: Record<panelId, { w, h }>` (px). Saat di-resize: `flex: 0 0 auto; width: w`.
+  Tinggi selalu eksplisit (`h ?? PANEL_DEFAULT_H`) agar handle bisa ubah tinggi bebas.
+- **Klik-ganda** handle → `onResetSize` (hapus entri → kembali mengikuti layout kolom + tinggi default).
+- Konstanta: `PANEL_DEFAULT_H=320`, `PANEL_MIN_W=280`, `PANEL_MIN_H=180`, `PANEL_GAP=12`.
+- Panel yang sudah di-pin lebarnya tetap px saat toggle kolom diubah; reset (klik-ganda) mengembalikannya
+  mengikuti layout. Recharts `ResponsiveContainer` mengikuti ukuran kartu otomatis.
+
+---
+
+## 23. Timeline + B/A Bands — Konsolidasi 2 Mode Chart (v1.2.0)
+
+**File:** `src/components/KPIChart.tsx` (`TimelineChart`), `src/store/useAppStore.ts`.
+
+Mode chart kini **hanya 2**: **Timeline** (default) & **Day Compare**. Mode "B/A Overlay"/"B/A Timeline"
+yang terpisah **dihapus**; framing B/A-nya **dilebur ke dalam Timeline**:
+
+- `ChartMode = "timeline" | "dayCompare"` (nilai `"overlay"` dibuang). Default `calculate()` →
+  `"timeline"` lalu langsung `refreshTimeline()`.
+- **Timeline** = **satu garis agregat** seluruh scope (mengikuti filter cluster/scope) sepanjang
+  `timelineRange` (awal→akhir data). `handleChartTimeline` kini me-**reuse `aggregateHour`** dan
+  mengembalikan **satu dataset** (bukan lagi per-entity).
+- **Warna garis ikut periode Before/After** (mengikuti range **sidebar** `beforeRange`/`afterRange`):
+  segmen di jendela Before berwarna `rc.chartA`, di After `rc.chartB`, sisanya **netral** (`rc.text`).
+  Diterapkan via **gradient stroke horizontal** (`<linearGradient>`) dengan *hard stop* di tepi tiap
+  jendela. Karena gradient memakai `objectBoundingBox` dan garis membentang persis `domMin..domMax`,
+  offset stop = `frac(x) = (x - domMin)/(domMax - domMin)` selaras dengan sumbu waktu.
+- Jendela B/A diambil dari sidebar via `dtWindow(beforeRange/afterRange)` (prop `beforeWin`/`afterWin`),
+  **di-clamp** ke domain chart; update **live** saat range sidebar diubah (tanpa re-fetch — hanya
+  re-render). Pita latar tipis (`ReferenceArea`, opacity 0.08) + garis batas `BEFORE`/`AFTER` memperkuat.
+- **StatPill** `Before`/`After`/`Δ` (ringkasan agregat dari `displayOverlay`) tetap di header panel.
+  Pipeline overlay **dipertahankan**: `handleQuery`/`buildOverlaySeries` mengisi `overlaySeries`, dan
+  `chartOverlay`/`refreshOverlay` me-refresh `displayOverlay` saat filter cluster diganti (untuk pill).
+- `Area`/`AreaChart` Recharts tak dipakai (di-drop); `ReferenceArea` + `<linearGradient>` dipakai.
+
+> Toggle Y-axis (§19), 1/2 kolom & resize kartu (§22), serta filter cluster/scope tetap berlaku.
+> Channel `kpi:chartOverlay` masih ada (kini hanya menyuplai angka ringkasan pill). Tiap panel pakai
+> id gradient unik via `useId()` agar tak bentrok antar-panel.
+
+---
+
+## 24. Parse Inkremental — Cache Per-File (v1.3.2)
+
+**File:** `electron/duckdb-handler.ts` (`fileParseCache`, `enrichCellFile`, `enrichEnodebFile`, `getFileParse`, `handleParse`).
+
+**Masalah lama:** `handleParse` selalu `resetDb()` lalu **read_csv + enrich semua file** dari awal. Jadi
+meng-upload ulang 1 dari 2 file counter memaksa kedua file di-parse ulang.
+
+**Sekarang:** enrichment per-file dipisah & **di-cache** di memori:
+- **Key cache:** OS path. **Validasi:** `mtimeMs` + `size` file (deteksi konten berubah) **dan**
+  `cellListSig` (hash Cell List — assignment cluster bergantung padanya).
+- `getFileParse()` mengembalikan hasil dari cache bila valid (skip `read_csv` + enrich), atau
+  meng-enrich baru via `enrichCellFile`/`enrichEnodebFile` lalu menyimpannya (hanya jika `ok`,
+  bukan error baca).
+- `handleParse` lalu **meng-combine** hasil semua file: merge rows per key (**di-clone** agar objek
+  cache tetap immutable terhadap mutasi merge + pewarisan eNodeB), union counter, replay
+  `clusterContribs` → `addCellCluster`/`enbClusterSet`, lalu DDL + `insertRows` seperti biasa.
+- Entri cache untuk file yang **tak lagi dirujuk** (dihapus/diganti) di-prune tiap parse.
+
+**Catatan & batasan:**
+- Yang dihemat = **read CSV + enrichment** (parse timestamp, resolve Cell, `numOrNull` per counter)
+  untuk file tak berubah. DuckDB tetap di-`resetDb()` + di-`insertRows` ulang dari gabungan (skema
+  union kolom bisa berubah saat file lain berubah) — jadi *insert* tetap jalan, *parsing* tidak.
+- Mengubah **Cell List** meng-invalidasi seluruh cache file (sig berubah) → semua di-parse ulang
+  (wajar: definisi cluster berubah). Mengubah file **counter** tidak menyentuh file lain.
+- Cache menyimpan baris enriched di JS heap (selain salinan DuckDB) → pemakaian memori naik;
+  trade-off yang disengaja demi parse inkremental.
+
+---
+
+## 25. Multi-RAT — Cell KPI 4G / 5G / 2G (v1.5.0)
+
+**File:** `electron/duckdb-handler.ts` (`detectSystem`, `parseCompoundCell`, `parseNrCell`,
+`parse2gCellName`, `resolveCell`, `enrichCellFile`), mirror di `src/utils/cellParser.ts`.
+
+Cell KPI CSV kini mendukung tiga teknologi. **Sistem dideteksi sekali per file** (`detectSystem`)
+dari kolom identitas yang ada — bukan per-baris:
+
+| Sistem | Kolom pemicu | `cell_name` | `enodeb_id` (join Cell List) | `cell_id` (join Cell List) |
+|--------|--------------|-------------|------------------------------|----------------------------|
+| **4G** | `Cell` (compound) | `Cell Name` | `eNodeB ID` | `Local Cell ID` |
+| **5G** | `NRDUCELL` (compound) | `NR DU Cell Name` | `gNodeB ID` | `Cell ID` |
+| **2G** | `GCELL` (compound) + kolom `LAC`/`CI` | `LABEL` (dari `GCELL`) | kolom `LAC` | kolom `CI` |
+
+- **Prioritas deteksi:** `NRDUCELL` → 5G, `GCELL` → 2G, selain itu 4G (`Cell` compound atau
+  fallback kolom terpisah seperti demo). 4G **tidak berubah**.
+- **5G** (`NRDUCELL` contoh: `gNodeB Function Name=…, NR DU Cell ID=24, NR DU Cell Name=C_…,
+  gNodeB ID=5149797, Cell ID=24`) di-parse mirip 4G; `gNodeB ID` & `Cell ID` jadi kunci join.
+  Catatan: `cell_id` diambil dari **`Cell ID`**, bukan `NR DU Cell ID`.
+- **2G** (`GCELL` contoh: `LABEL=E_GRT146MD1_CINTANAGARA_MD03, CellIndex=598, CGI=…`): `GCELL` hanya
+  memasok **cell name** (`LABEL`); kunci join diambil dari **kolom terpisah** `LAC` (→ `enodeb_id`)
+  dan `CI` (→ `cell_id`). `cell_type` di-set `2G`.
+- **Invarian:** di semua sistem, kunci join Cell List tetap pasangan logis `enodeb_id + cell_id`,
+  jadi seluruh pipeline hilir (cluster lookup `byCompound`, inheritance, agregasi, export) tak
+  berubah. `NON_COUNTER` menambah `nrducell`/`gcell`/`lac`/`ci` agar kolom identitas itu tak
+  diperlakukan sebagai counter.
+- **eNodeB-level counter file** (`enrichEnodebFile`) tetap berbasis `eNodeB ID`/`NE Name` (4G);
+  multi-RAT berlaku untuk file **Cell**.
+
+---
+
+## 26. Mode Raw-only — Auto-KPI tanpa Formula File (v1.6.0)
+
+**File:** `src/utils/configFiles.ts` (`autoKpiFormulas`, `aggSql`, `AGG_OPS`, `deriveUnit`),
+`src/store/useAppStore.ts` (`parseFiles`, `removeConfigFile`, `setKpiAgg`, `prevAggOf`),
+`src/components/Sidebar.tsx` (dropdown operator per-KPI). Tipe baru di `src/types/index.ts`.
+
+Formula KPI file kini **opsional**. Bila tidak diunggah, app mensintesis **satu KPI per kolom
+counter** sehingga user bisa langsung Calculate dari data mentah.
+
+- **`autoKpiFormulas(counterColumns, prevAgg?)`** — bikin `KpiFormula` per counter:
+  `sql_formula = OP([counter])` (bracket di-quote aman oleh `autoQuoteFormula`), `kpi_id` di-sanitize
+  dari nama kolom, `unit` dari suffix `(...)` nama. Jumlah KPI = jumlah counter (= jumlah chart yang
+  bisa dibuat).
+- **Operator agregasi per-KPI** — `AggOp = "SUM" | "AVG" | "MAX" | "MIN"` (default `AVG`). Field baru
+  di `KpiFormula`: `auto?: boolean`, `counter?: string` (kolom sumber), `agg?: AggOp`. Dropdown di
+  `Sidebar` (`AGG_OPS`) memanggil `setKpiAgg(kpiId, agg)` → rebuild `sql_formula` via `aggSql`.
+- **Pemilihan default:** `parseFiles()` auto-pilih **15 KPI pertama** (`selKPIs`) agar tabel/chart
+  ringan; semua tetap muncul di panel KPI sidebar.
+- **Operator survive re-parse:** `prevAggOf(formulas)` memanen `counter → agg` yang sudah dipilih user
+  sebelum re-parse, lalu diteruskan ke `autoKpiFormulas` agar tidak reset ke `AVG`.
+- **Drop Formula file saat data sudah ter-parse** (`removeConfigFile("formula")`): rebuild auto-KPI
+  **in-place** tanpa re-parse (grouping cluster independen dari formula); bila belum ter-parse →
+  `formulas`/`selKPIs` dikosongkan dan menunggu.
+- **Cluster grouping** tetap mengikuti Cell List bila ada; tanpa Cell List → satu cluster `All Cells`.
+
+> Demo & file Formula eksplisit (`parseKpiFormulas`) tetap berfungsi seperti biasa — auto-KPI hanya
+> jadi fallback saat `files.formula` kosong.
+
+---
+
+## 27. Export Raw Data — Stream CSV ke Disk (ada sejak v1.2.0; didokumentasikan v1.6.0)
+
+**File:** `src/components/RawExportPage.tsx` (overlay UI), `src/components/Header.tsx` (tombol pembuka),
+`electron/duckdb-handler.ts` (`handleExportRaw`), `electron/main.ts` (`kpi:openSaveDialog`).
+
+Halaman overlay untuk meng-export **baris enriched** (satu baris per cell/eNodeB per **jam**, dengan
+semua kolom counter yang ter-join) ke CSV, di-scope rentang hari pilihan. Di-buka via tombol
+**"Export Raw Data"** di `Header` (`setRawExportOpen(true)`).
+
+**Alur:**
+```
+RawExportPage (pilih source cell/enodeb + day range)
+  → ipc.openSaveDialog(...)  → path target (native save dialog)
+  → ipc.exportRaw({ startTs, endTs, source, filePath }, onProgress)
+      → handleExportRaw (SELECT … WHERE ts ∈ [start,end) ORDER BY ts;
+                         fs.createWriteStream, tulis per chunk 2000 baris,
+                         emit kpi:exportProgress { progress, rowsWritten })
+  ← ExportRawResult { rowCount, columns, filePath }
+```
+
+**Kolom export:**
+- **Cell:** `Date`, `Hour` (0–23), `CellName`, `eNodeB_ID`, `CI`, lalu `Cluster_1..Cluster_N`,
+  lalu semua counter (termasuk counter eNodeB yang **diwariskan** bila file eNodeB juga dimuat).
+- **eNodeB:** `Date`, `Hour`, `eNodeB_ID`, `NE_Name`, `Cluster_1..N`, lalu counter.
+- `N = state.maxClusterCols` (clamp **1..5**). Entity di luar semua cluster (`outside cluster`, §21)
+  → **semua** kolom Cluster diisi `Outside Cluster 1..N` (jelas terlihat di export).
+
+**Export Busy Hour (saat app dalam mode Daily → Busy Hour, §28):**
+- `RawExportPage` menampilkan opsi **"Busy hour only"** (checkbox section "Granularity") hanya bila
+  `granularity='daily' && dailyMode='busyHour'`. Aktif → export **1 baris per cell/eNodeB per hari**
+  pada **network busy hour** hari itu; kolom `Hour` = jam peak. Kolom lain **identik** dengan export
+  full-hourly.
+- KPI acuan = `busyRef` (mirror `busyRefOf` store: `busyHourKpiId` → else KPI terpilih pertama →
+  else formula pertama), diteruskan ke handler via `busyHour`/`busyHourKpi` (`kpi:exportRaw`).
+- `handleExportRaw` me-reuse **`busyHoursForWindow`** (global per hari, MAX) atas tabel sumber
+  (`scope='all'` untuk cell, `'enodeb'` untuk eNodeB; `cluster='all'`) lalu menambah `AND ts IN (...)`
+  ke WHERE export (list kosong → `1 = 0`, cocok-nothing). Nama file dapat suffix `_busyhour`.
+
+**Catatan:**
+- Sumber dipilih hanya bila kedua jenis file (cell + eNodeB) dimuat; selain itu otomatis.
+- `cell_counters` hanya menyimpan cluster **pertama**, jadi export memakai `state.cellClusterMap` /
+  `state.enodebClusterMap` (daftar **lengkap** cluster per entity) untuk mengisi `Cluster_1..N`.
+- Streaming langsung ke disk di main process → tak menahan seluruh dataset di memori renderer.
+- `kpi:writeTextFile` (main.ts) terpisah dipakai untuk **export CSV per-chart** (dataset chart kecil,
+  dibangun di renderer lalu ditulis sekali jalan).
+
+---
+
+## 28. Granularity Hourly/Daily & Busy Hour (v1.7.0)
+
+**File:** `electron/duckdb-handler.ts` (`busyHoursForWindow`, `aggregateGlobalWindow`, `whereClause`
+tsFilter, `handleQuery`, `handleChartTimeline`, helper `localDayStart`/`localDayEnd`/`enumLocalDays`),
+`src/store/useAppStore.ts`, `src/components/Sidebar.tsx` (`GranularityPanel`, `Segmented`,
+`DateHourRange` mode daily), `src/components/KPIChart.tsx` (`TimelineChart` x-axis daily). Tipe
+`Granularity`/`DailyMode` di `src/types/index.ts`.
+
+Menggulung data hourly → **daily**, dengan dua mode roll-up.
+
+**Pilihan (sidebar, section "Granularity"):**
+- **Hourly** (default) → perilaku lama persis, tak berubah.
+- **Daily / Normal** → agregasi seluruh 24 jam tiap hari. Tabel Before/After identik dgn hourly
+  (baris sama), date picker B/A jadi **level-hari**, chart Timeline jadi **1 titik/hari**.
+- **Daily / Busy Hour** → dropdown **KPI acuan**; per hari dicari **jam peak** KPI acuan, lalu semua
+  KPI diambil **hanya di jam itu**.
+
+**Busy hour = network busy hour, global per hari, MAX** (sesuai keputusan desain):
+- Untuk tiap hari lokal di window, `busyHoursForWindow` me-reuse `aggregateHour` (KPI acuan, agregat
+  **scope-wide global** per jam), lalu argmax per hari → satu `ts` peak/hari. Selalu MAX (apa pun
+  arah KPI). Hari tanpa data acuan tidak berkontribusi.
+- Filter `tsFilter: number[]` (daftar `ts` peak) diteruskan ke `whereClause` → `WHERE ts IN (...)`
+  (list kosong → `1 = 0`, cocok-nothing, bukan semua baris). Dipakai `aggregateEntity` (tabel),
+  `aggregateHour`/`buildOverlaySeries` (pill B/A), `aggregateGlobalWindow` (chart per-hari).
+
+**Tabel (tetap Before/After):** `handleQuery` menghitung busy-`ts` untuk window **Before** & **After**
+terpisah (`cluster='all'`, menyamai tabel yang tak ter-filter cluster), lalu `aggregateEntity`
+difilter ke busy-`ts`. `beforeHours`/`afterHours` jadi **jumlah hari** (= jumlah busy-jam).
+
+**Chart (Timeline daily):** `handleChartTimeline` saat `granularity='daily'` me-loop hari
+(`enumLocalDays`) lalu per hari memanggil `aggregateGlobalWindow` (Normal: seluruh hari; Busy Hour:
+hanya busy-`ts` hari itu) → **1 titik/hari**, label = day-start `ts`. Renderer `TimelineChart`
+memformat x-axis & tooltip sebagai tanggal (`fmtDay`) via prop `daily`. Band & gradient B/A tetap.
+Busy hour untuk chart dihitung pada **cluster aktif** (`activeCluster`) — "global atas seleksi saat ini".
+
+**Store:** state `granularity`/`dailyMode`/`busyHourKpiId`; `busyRefOf` me-resolve formula acuan
+(id terpilih → else KPI terpilih pertama → else formula pertama; **boleh** KPI yang tak terpilih).
+`calculate()` & `refreshTimeline()` mengirim `granularity`/`dailyMode`/`busyHourKpi`. Toggle
+`setGranularity`/`setDailyMode`/`setBusyHourKpi` saat `appState='results'` **otomatis re-Calculate**
+agar tabel & chart konsisten (efek samping: panel chart di-reset ke satu, `chartMode`→timeline,
+`activeCluster`→all — karena `calculate()` mereset ini).
+
+**Catatan & batasan:**
+- Asumsi data **hourly** (1 baris/jam) seperti seluruh app; busy hour memilih satu epoch-jam/hari.
+- Day Compare (§20) **tidak** terpengaruh granularity (tetap sumbu 0–23 per hari).
+- Tabel memakai busy hour `cluster='all'`, chart memakai `activeCluster` → bisa beda jam saat sebuah
+  cluster dipilih di chart (disengaja: "global atas konteks filter masing-masing").
+- Mode IPC backward-compatible: field baru **opsional**; absen ⇒ jalur hourly lama.

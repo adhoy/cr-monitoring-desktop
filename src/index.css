@@ -1,0 +1,129 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ── Light theme (default) ────────────────────────── */
+:root {
+  --c-bg:         #F8FAFC;
+  --c-surface:    #FFFFFF;
+  --c-surface2:   #F1F5F9;
+  --c-surfHov:    #F8FAFC;
+  --c-border:     #E2E8F0;
+  --c-border2:    #CBD5E1;
+  --c-text:       #0F172A;
+  --c-textSub:    #475569;
+  --c-textMuted:  #94A3B8;
+  --c-accent:     #D97706;
+  --c-accentBg:   #FFFBEB;
+  --c-accentLt:   #FEF3C7;
+  --c-accentDk:   #92400E;
+  --c-accentRing: #FCD34D;
+  --c-pos:        #059669;
+  --c-posBg:      #ECFDF5;
+  --c-posBdr:     #A7F3D0;
+  --c-neg:        #DC2626;
+  --c-negBg:      #FEF2F2;
+  --c-negBdr:     #FECACA;
+  --c-ntrl:       #64748B;
+  --c-ntrlBg:     #F1F5F9;
+  --c-ntrlBdr:    #E2E8F0;
+  --c-chartA:     #2563EB;
+  --c-chartB:     #D97706;
+  --c-chartGrid:  #E2E8F0;
+  --c-sidebar:    #FFFFFF;
+  color-scheme: light;
+}
+
+/* ── Dark theme ──────────────────────────────────── */
+[data-theme="dark"] {
+  --c-bg:         #0F1117;
+  --c-surface:    #181C25;
+  --c-surface2:   #1E2231;
+  --c-surfHov:    #1E2231;
+  --c-border:     #2A2F42;
+  --c-border2:    #363D55;
+  --c-text:       #E2E8F0;
+  --c-textSub:    #8892A4;
+  --c-textMuted:  #4A526A;
+  --c-accent:     #D97706;
+  --c-accentBg:   #1C1507;
+  --c-accentLt:   #2A1F08;
+  --c-accentDk:   #FCD34D;
+  --c-accentRing: #78450A;
+  --c-pos:        #10B981;
+  --c-posBg:      #062319;
+  --c-posBdr:     #064E3B;
+  --c-neg:        #EF4444;
+  --c-negBg:      #1C0808;
+  --c-negBdr:     #7F1D1D;
+  --c-ntrl:       #6B7280;
+  --c-ntrlBg:     #1A1D27;
+  --c-ntrlBdr:    #2A2F42;
+  --c-chartA:     #3B82F6;
+  --c-chartB:     #F59E0B;
+  --c-chartGrid:  #2A2F42;
+  --c-sidebar:    #181C25;
+  color-scheme: dark;
+}
+
+/* ── Global reset ────────────────────────────────── */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background 0.2s, color 0.2s;
+}
+::selection {
+  background: var(--c-accentLt);
+  color: var(--c-accentDk);
+}
+
+/* Scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-border2) transparent;
+}
+*::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--c-border2);
+  border-radius: 3px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--c-textMuted);
+}
+
+input[type="text"],
+input[type="file"],
+input[type="datetime-local"],
+select,
+button {
+  font-family: inherit;
+}
+
+/* Recharts: inherit theme colors for default text */
+.recharts-text {
+  fill: var(--c-textMuted);
+}

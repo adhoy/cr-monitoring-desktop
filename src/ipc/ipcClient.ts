@@ -1,0 +1,205 @@
+import type {
+  CellListRow,
+  KpiFormula,
+  LogEntry,
+  OverlaySeriesMap,
+  ScopeFilter,
+  TableRow,
+  TimelineDataMap,
+  DayCompareDataMap,
+  ParsedFileMeta,
+  TimeWindow,
+  Granularity,
+  DailyMode,
+} from '@/types'
+
+type ProgressFn = (progress: number, label: string) => void
+
+export interface ParseParams {
+  cellFilePaths: string[]
+  enodebFilePaths: string[]
+  cellList: CellListRow[]
+}
+
+export interface ParseResult {
+  cellMeta: ParsedFileMeta[]
+  enodebMeta: ParsedFileMeta[]
+  counterColumns: string[]
+  clusters: string[]
+  enodebs: string[]
+  cells: string[]
+  /** Unique cell count per cluster (cells present in the data). */
+  clusterCellCounts: Record<string, number>
+  rowCount: number
+  minTs: number | null
+  maxTs: number | null
+  logs: LogEntry[]
+}
+
+export interface QueryParams {
+  scopeFilter: ScopeFilter
+  scopeSel: string[]
+  kpis: KpiFormula[]
+  before: TimeWindow
+  after: TimeWindow
+  granularity?: Granularity
+  dailyMode?: DailyMode
+  busyHourKpi?: KpiFormula | null
+}
+
+export interface QueryResult {
+  tableRows: TableRow[]
+  overlaySeries: OverlaySeriesMap
+  clusterMap: Record<string, string>
+  beforeHours: number
+  afterHours: number
+  logs: LogEntry[]
+}
+
+export interface ExportRawParams {
+  startTs: number
+  endTs: number
+  source: 'cell' | 'enodeb'
+  filePath: string
+  /** Restrict to each day's network busy hour (one row/day at the peak hour). */
+  busyHour?: boolean
+  busyHourKpi?: KpiFormula | null
+}
+
+export interface ExportRawResult {
+  rowCount: number
+  columns: number
+  filePath: string
+  logs: LogEntry[]
+}
+
+/**
+ * Promise-based wrapper around the Electron main-process DuckDB engine. The
+ * surface mirrors the old `workerClient` so the store needs only minimal changes.
+ */
+class IpcClient {
+  async parse(params: ParseParams, onProgress?: ProgressFn): Promise<ParseResult> {
+    const requestId = crypto.randomUUID()
+    if (onProgress) {
+      window.electronAPI.removeAllListeners('kpi:parseProgress')
+      window.electronAPI.onParseProgress((_ev, data) => onProgress(data.progress, data.fileName))
+    }
+    const res = await window.electronAPI.parse({ requestId, ...params })
+    window.electronAPI.removeAllListeners('kpi:parseProgress')
+    return res as ParseResult
+  }
+
+  async query(params: QueryParams, onProgress?: ProgressFn): Promise<QueryResult> {
+    const requestId = crypto.randomUUID()
+    if (onProgress) {
+      window.electronAPI.removeAllListeners('kpi:queryProgress')
+      window.electronAPI.onQueryProgress((_ev, data) => onProgress(data.progress, data.stage))
+    }
+    window.electronAPI.removeAllListeners('kpi:perfTiming')
+    window.electronAPI.onPerfTiming((_ev, data) => {
+      // eslint-disable-next-line no-console
+      console.log('[KPI Generate] PERF_TIMING:', data.timings)
+      // eslint-disable-next-line no-console
+      console.table(data.timings)
+    })
+    const res = await window.electronAPI.query({ requestId, ...params })
+    window.electronAPI.removeAllListeners('kpi:queryProgress')
+    window.electronAPI.removeAllListeners('kpi:perfTiming')
+    return res as QueryResult
+  }
+
+  async chartOverlay(params: {
+    kpis: KpiFormula[]
+    scopeFilter: ScopeFilter
+    scopeSel: string[]
+    cluster: string
+    before: TimeWindow
+    after: TimeWindow
+  }): Promise<{ overlaySeries: OverlaySeriesMap }> {
+    const res = await window.electronAPI.chartOverlay({ requestId: crypto.randomUUID(), ...params })
+    return res as { overlaySeries: OverlaySeriesMap }
+  }
+
+  async chartTimeline(params: {
+    kpis: KpiFormula[]
+    scopeFilter: ScopeFilter
+    scopeSel: string[]
+    cluster: string
+    range: TimeWindow
+    granularity?: Granularity
+    dailyMode?: DailyMode
+    busyHourKpi?: KpiFormula | null
+  }): Promise<{ timelineData: TimelineDataMap }> {
+    const res = await window.electronAPI.chartTimeline({ requestId: crypto.randomUUID(), ...params })
+    return res as { timelineData: TimelineDataMap }
+  }
+
+  async chartDayCompare(params: {
+    kpis: KpiFormula[]
+    scopeFilter: ScopeFilter
+    scopeSel: string[]
+    cluster: string
+    days: { startTs: number; endTs: number; label: string }[]
+  }): Promise<{ dayCompareData: DayCompareDataMap }> {
+    const res = await window.electronAPI.chartDayCompare({ requestId: crypto.randomUUID(), ...params })
+    return res as { dayCompareData: DayCompareDataMap }
+  }
+
+  /** Stream enriched raw rows for a day range to a CSV file on disk. */
+  async exportRaw(
+    params: ExportRawParams,
+    onProgress?: (progress: number, rowsWritten: number) => void
+  ): Promise<ExportRawResult> {
+    const requestId = crypto.randomUUID()
+    if (onProgress) {
+      window.electronAPI.removeAllListeners('kpi:exportProgress')
+      window.electronAPI.onExportProgress((_ev, data) => onProgress(data.progress, data.rowsWritten))
+    }
+    const res = await window.electronAPI.exportRaw({ requestId, ...params })
+    window.electronAPI.removeAllListeners('kpi:exportProgress')
+    return res as ExportRawResult
+  }
+
+  /** App version from package.json (via main process) — single source of truth. */
+  appVersion(): Promise<string> {
+    return window.electronAPI.appVersion()
+  }
+
+  openFileDialog(options: {
+    title?: string
+    filters?: { name: string; extensions: string[] }[]
+    properties?: ('openFile' | 'multiSelections')[]
+  }): Promise<{ canceled: boolean; filePaths: string[] }> {
+    return window.electronAPI.openFileDialog(options)
+  }
+
+  /** Native "save as" dialog → chosen target path (or canceled). */
+  openSaveDialog(options: {
+    title?: string
+    defaultPath?: string
+    filters?: { name: string; extensions: string[] }[]
+  }): Promise<{ canceled: boolean; filePath?: string }> {
+    return window.electronAPI.openSaveDialog(options)
+  }
+
+  /** Read a small config CSV (Cell List / Formula KPI) from a local path. */
+  readTextFile(filePath: string): Promise<string> {
+    return window.electronAPI.readTextFile(filePath)
+  }
+
+  /** Materialise generated text to a temp file and return its path (demo data). */
+  writeTempFile(name: string, content: string): Promise<string> {
+    return window.electronAPI.writeTempFile(name, content)
+  }
+
+  /** Write text content to a user-chosen path (per-chart CSV export). */
+  writeTextFile(filePath: string, content: string): Promise<string> {
+    return window.electronAPI.writeTextFile(filePath, content)
+  }
+}
+
+let instance: IpcClient | null = null
+export function getIpcClient(): IpcClient {
+  if (!instance) instance = new IpcClient()
+  return instance
+}

@@ -1,0 +1,16 @@
+diff --git a/node_modules/duckdb/src/duckdb/third_party/fmt/include/fmt/format.h b/node_modules/duckdb/src/duckdb/third_party/fmt/include/fmt/format.h
+index 4c51630..0bfb04f 100644
+--- a/node_modules/duckdb/src/duckdb/third_party/fmt/include/fmt/format.h
++++ b/node_modules/duckdb/src/duckdb/third_party/fmt/include/fmt/format.h
+@@ -321,8 +321,10 @@ inline typename Container::value_type* get_data(Container& c) {
+   return c.data();
+ }
+ 
+-#ifdef _SECURE_SCL
++#if defined(_SECURE_SCL) && _SECURE_SCL && defined(_MSVC_STL_VERSION) && _MSVC_STL_VERSION < 143
+ // Make a checked iterator to avoid MSVC warnings.
++// NOTE: stdext::checked_array_iterator was removed in newer MSVC toolsets
++// (VS 2022 17.10+/VS 2026), so only use it on older STLs.
+ template <typename T> using checked_ptr = stdext::checked_array_iterator<T*>;
+ template <typename T> checked_ptr<T> make_checked(T* p, std::size_t size) {
+   return {p, size};

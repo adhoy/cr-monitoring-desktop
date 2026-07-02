@@ -1,0 +1,1559 @@
+import { ipcMain, type IpcMainInvokeEvent } from 'electron'
+import fs from 'fs'
+// duckdb is a CommonJS native addon; its bundled types are loose, so the
+// connection/rows are handled as `any` here. All SQL is built in this file.
+import Database from 'duckdb'
+
+/* ------------------------------------------------------------------ */
+/* DuckDB connection + promise wrappers                                */
+/* ------------------------------------------------------------------ */
+
+let db: any = null
+let conn: any = null
+
+/** (Re)create a fresh in-memory database + connection, discarding old state. */
+function resetDb(): any {
+  db = new (Database as any).Database(':memory:')
+  conn = db.connect()
+  return conn
+}
+
+function getConn(): any {
+  if (!conn) resetDb()
+  return conn
+}
+
+function allP(c: any, sql: string, params: unknown[] = []): Promise<any[]> {
+  return new Promise((resolve, reject) => {
+    c.all(sql, ...params, (err: Error | null, rows: any[]) => {
+      if (err) reject(err)
+      else resolve(rows ?? [])
+    })
+  })
+}
+
+function execP(c: any, sql: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    c.exec(sql, (err: Error | null) => {
+      if (err) reject(err)
+      else resolve()
+    })
+  })
+}
+
+/* ------------------------------------------------------------------ */
+/* Small ported helpers (no imports from src/)                         */
+/* ------------------------------------------------------------------ */
+
+const HOUR = 3_600_000
+
+/**
+ * Bucket label for cells/eNodeBs that are NOT defined in the Cell List. Used as
+ * the single aggregation cluster (entity_cluster); the raw export spells it out
+ * per column as "Outside Cluster 1..N" (see handleExportRaw).
+ */
+const OUTSIDE_CLUSTER = 'outside cluster'
+
+/**
+ * Default cluster when NO Cell List is provided at all (raw-data-only flow):
+ * every cell/eNodeB is grouped into this single cluster, so cluster-scope
+ * aggregation averages across the whole raw dataset. Distinct from
+ * OUTSIDE_CLUSTER, which means "a Cell List exists but this entity isn't in it".
+ */
+const ALL_CLUSTER = 'All Cells'
+
+interface LogEntry {
+  level: 'info' | 'warning' | 'error'
+  message: string
+  ts: number
+}
+function log(logs: LogEntry[], level: LogEntry['level'], message: string) {
+  logs.push({ level, message, ts: Date.now() })
+}
+
+const NULL_TOKENS = new Set(['nil', 'null', '(null)', 'n/a', 'na', '#n/a', 'none', 'nan', '-', '--'])
+function isNullLike(s: string): boolean {
+  return s === '' || NULL_TOKENS.has(s.toLowerCase())
+}
+/** Raw CSV value → finite number, or null. */
+function numOrNull(v: unknown): number | null {
+  if (v == null) return null
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  const s = String(v).trim()
+  if (isNullLike(s)) return null
+  const cleaned = s.replace(/,/g, '')
+  if (/^-?\d*\.?\d+(?:[eE][-+]?\d+)?$/.test(cleaned)) {
+    const n = Number(cleaned)
+    if (Number.isFinite(n)) return n
+  }
+  return null
+}
+/** Coerce SQL output to a finite number or null (handles NaN / Infinity). */
+function cleanNumber(v: unknown): number | null {
+  if (v == null) return null
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+function parseTimestamp(raw: unknown): number | null {
+  if (raw == null) return null
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  const s = String(raw).trim()
+  if (!s) return null
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i)
+  if (m) {
+    let hour = parseInt(m[4], 10)
+    const ampm = m[7]?.toUpperCase()
+    if (ampm === 'PM' && hour < 12) hour += 12
+    if (ampm === 'AM' && hour === 12) hour = 0
+    const d = new Date(parseInt(m[3], 10), parseInt(m[1], 10) - 1, parseInt(m[2], 10), hour, parseInt(m[5], 10), m[6] ? parseInt(m[6], 10) : 0)
+    return Number.isNaN(d.getTime()) ? null : d.getTime()
+  }
+  const t = Date.parse(s)
+  return Number.isNaN(t) ? null : t
+}
+function floorToHour(ts: number): number {
+  return ts - (ts % HOUR)
+}
+/** Local midnight (start of day) for the day containing `ts` — DST-safe, mirrors
+ *  the renderer's `dayStartOf`. Used to group hours into days for busy-hour. */
+function localDayStart(ts: number): number {
+  const d = new Date(ts)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime()
+}
+/** Local midnight of the day AFTER `dayStart` (exclusive end; DST-safe). */
+function localDayEnd(dayStart: number): number {
+  const d = new Date(dayStart)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime()
+}
+/** Every local day-start ts from `startTs` up to (excluding) `endTsExclusive`. */
+function enumLocalDays(startTs: number, endTsExclusive: number): number[] {
+  const out: number[] = []
+  let d = new Date(localDayStart(startTs))
+  while (d.getTime() < endTsExclusive) {
+    out.push(d.getTime())
+    d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0)
+  }
+  return out
+}
+
+interface ParsedCell {
+  cell_name: string
+  cell_id: string
+  enodeb_id: string
+  enodeb_name: string
+  cell_type: string
+}
+
+/**
+ * Radio access technology of a Cell counter file, detected once per file from
+ * which compound identity column is present:
+ *   - `4g` → `Cell` column   (Ericsson eNodeB compound, the original format)
+ *   - `5g` → `NRDUCELL` column (gNodeB NR DU Cell compound)
+ *   - `2g` → `GCELL` column   (GSM cell label; LAC/CI live in separate columns)
+ * In every case the join keys against the Cell List stay the same logical pair
+ * (`enodeb_id` + `cell_id`); only where those values come from differs.
+ */
+type System = '4g' | '5g' | '2g'
+function detectSystem(lower: Record<string, string>): System {
+  if (lower['nrducell']) return '5g'
+  if (lower['gcell']) return '2g'
+  return '4g'
+}
+
+/** Split an Ericsson/Huawei-style "Key=Value, Key=Value" compound into a map. */
+function parseKvPairs(value: string): Record<string, string> {
+  const map: Record<string, string> = {}
+  for (const part of value.split(', ')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    map[part.slice(0, eq).trim()] = part.slice(eq + 1).trim()
+  }
+  return map
+}
+
+/** Parse the 4G `Cell` compound string (eNodeB Function Name=…, Local Cell ID=…). */
+function parseCompoundCell(value: string): ParsedCell | null {
+  if (!value || value.indexOf('=') === -1) return null
+  const map = parseKvPairs(value)
+  const result: ParsedCell = {
+    cell_name: map['Cell Name'] ?? '',
+    cell_id: map['Local Cell ID'] ?? '',
+    enodeb_id: map['eNodeB ID'] ?? '',
+    enodeb_name: map['eNodeB Function Name'] ?? '',
+    cell_type: map['Cell FDD TDD indication'] ?? '',
+  }
+  if (!result.cell_id && !result.cell_name && !result.enodeb_id) return null
+  return result
+}
+
+/**
+ * Parse the 5G `NRDUCELL` compound string, e.g.:
+ *   "gNodeB Function Name=…, NR DU Cell ID=24, NR DU Cell Name=C_…, gNodeB ID=5149797, Cell ID=24"
+ * Maps gNodeB ID → enodeb_id and Cell ID → cell_id so the Cell List join key
+ * (enodeb_id + cell_id) is identical to 4G.
+ */
+function parseNrCell(value: string): ParsedCell | null {
+  if (!value || value.indexOf('=') === -1) return null
+  const map = parseKvPairs(value)
+  const result: ParsedCell = {
+    cell_name: map['NR DU Cell Name'] ?? '',
+    cell_id: map['Cell ID'] ?? '',
+    enodeb_id: map['gNodeB ID'] ?? '',
+    enodeb_name: map['gNodeB Function Name'] ?? '',
+    cell_type: '',
+  }
+  if (!result.cell_id && !result.cell_name && !result.enodeb_id) return null
+  return result
+}
+
+/** Extract the GSM cell name from the 2G `GCELL` compound (LABEL=…, CellIndex=…, CGI=…). */
+function parse2gCellName(value: string): string {
+  if (!value || value.indexOf('=') === -1) return ''
+  return parseKvPairs(value)['LABEL'] ?? ''
+}
+
+function pick(row: Record<string, unknown>, lower: Record<string, string>, candidates: string[]): unknown {
+  for (const c of candidates) {
+    const key = lower[c]
+    if (key !== undefined) return row[key]
+  }
+  return undefined
+}
+function str(v: unknown): string {
+  return v == null ? '' : String(v).trim()
+}
+function resolveCell(row: Record<string, unknown>, lower: Record<string, string>, neName: string, system: System): ParsedCell | null {
+  if (system === '5g') {
+    const raw = pick(row, lower, ['nrducell'])
+    if (typeof raw === 'string') {
+      const parsed = parseNrCell(raw)
+      if (parsed) {
+        if (!parsed.enodeb_name && neName) parsed.enodeb_name = neName
+        return parsed
+      }
+    }
+    return null
+  }
+  if (system === '2g') {
+    // Cell name comes from GCELL's LABEL; the join keys come from the separate
+    // LAC (→ enodeb_id) and CI (→ cell_id) columns.
+    const raw = pick(row, lower, ['gcell'])
+    const cellName = typeof raw === 'string' ? parse2gCellName(raw) : ''
+    const enodeb_id = str(pick(row, lower, ['lac']))
+    const cell_id = str(pick(row, lower, ['ci']))
+    if (!cellName && !enodeb_id && !cell_id) return null
+    return { cell_name: cellName, cell_id, enodeb_id, enodeb_name: neName, cell_type: '2G' }
+  }
+  const cellRaw = pick(row, lower, ['cell'])
+  if (typeof cellRaw === 'string') {
+    const parsed = parseCompoundCell(cellRaw)
+    if (parsed) {
+      if (!parsed.enodeb_name && neName) parsed.enodeb_name = neName
+      return parsed
+    }
+  }
+  const fallback: ParsedCell = {
+    cell_name: str(pick(row, lower, ['cell_name', 'cell name'])),
+    cell_id: str(pick(row, lower, ['cell_id', 'local cell id', 'cellid'])),
+    enodeb_id: str(pick(row, lower, ['enodeb_id', 'enodeb id', 'enodebid'])),
+    enodeb_name: str(pick(row, lower, ['enodeb_name', 'enodeb function name', 'ne name'])) || neName,
+    cell_type: str(pick(row, lower, ['cell_type', 'cell fdd tdd indication'])),
+  }
+  if (!fallback.cell_id && !fallback.cell_name && !fallback.enodeb_id) return null
+  return fallback
+}
+
+/** lowercase-key → original-key index, built once per file (columns are stable). */
+function colsLowerIndex(columns: string[]): Record<string, string> {
+  const idx: Record<string, string> = {}
+  for (const c of columns) idx[c.toLowerCase().trim()] = c
+  return idx
+}
+function findTimeKey(lower: Record<string, string>): string | undefined {
+  return lower['start time'] ?? lower['timestamp'] ?? lower['time'] ?? lower['date']
+}
+
+const NON_COUNTER = new Set([
+  'start time', 'timestamp', 'time', 'date', 'period(min)', 'period', 'ne name', 'cell', 'cell_id', 'enodeb_id', 'cluster',
+  // 5G (NRDUCELL) / 2G (GCELL) identity columns — these carry cell/eNodeB
+  // identity, not measurements, so they must never be treated as counters.
+  'nrducell', 'gcell', 'lac', 'ci',
+])
+const META_FIELDS = new Set([
+  'ts', 'cell_name', 'cell_id', 'enodeb_id', 'enodeb_name', 'ne_name', 'cell_type', 'cluster', 'entity_cell', 'entity_enodeb', 'entity_cluster',
+])
+
+function sqlStr(v: string): string {
+  return `'${v.replace(/'/g, "''")}'`
+}
+
+/**
+ * Convert a user formula to DuckDB-safe SQL: AlaSQL `[col]` → `"col"`, then quote
+ * every recognised counter column (longest first) so exact case and special
+ * characters (spaces, dots, parens) survive. Columns already double-quoted are
+ * left alone.
+ *
+ * A final fallback quotes any remaining bare *dotted* identifier (plus an
+ * optional trailing " (unit)" suffix) that the known-column pass missed — e.g.
+ * a counter the formula references by a name not in `counterColumns` (a file
+ * that wasn't loaded, or a slight naming mismatch). Without this DuckDB throws
+ * `Parser Error: syntax error` on the dots. It tokenises so already-quoted
+ * "..." spans are left whole (never re-entered — names may contain `-`, as in
+ * `L.E-RAB...`), and SQL function names have no dot so calls like `sum(...)` /
+ * `nullif(...)` are untouched.
+ */
+function autoQuoteFormula(formula: string, counterColumns: string[]): string {
+  let out = formula.replace(/\[([^\]]+)\]/g, '"$1"')
+  const sorted = [...counterColumns].sort((a, b) => b.length - a.length)
+  for (const col of sorted) {
+    if (!out.includes(col)) continue
+    const escaped = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(`(?<!")${escaped}(?!")`, 'g')
+    out = out.replace(re, `"${col}"`)
+  }
+  out = out.replace(
+    /"[^"]*"|[A-Za-z_][\w-]*(?:\.[\w-]+)+(?:\s+\([^)]*\))?/g,
+    (m) => (m.startsWith('"') ? m : `"${m}"`),
+  )
+  return out
+}
+
+/* ------------------------------------------------------------------ */
+/* Cell List index (cluster lookup)                                    */
+/* ------------------------------------------------------------------ */
+
+interface CellListRow {
+  cell_id: string
+  enodeb_id: string
+  ne_name: string
+  clusters: string[]
+}
+function buildCellListIndex(cellList: CellListRow[]) {
+  // byCompound: exact (eNodeB ID + Local Cell ID) → clusters, used for cell files.
+  // byEnodebId / byNeName: eNodeB-level keys, used only for eNodeB files.
+  // (A by-Local-Cell-ID map was removed: that ID is not globally unique.)
+  const byCompound = new Map<string, string[]>()
+  const byEnodebId = new Map<string, string[]>()
+  const byNeName = new Map<string, string[]>()
+  for (const r of cellList) {
+    const cl = (r.clusters ?? []).filter(Boolean)
+    if (!cl.length) continue
+    if (r.enodeb_id && r.cell_id) byCompound.set(`${r.enodeb_id}|${r.cell_id}`, cl)
+    if (r.enodeb_id) byEnodebId.set(r.enodeb_id, cl)
+    if (r.ne_name) byNeName.set(r.ne_name, cl)
+  }
+  return { byCompound, byEnodebId, byNeName }
+}
+// NOTE: cluster lookup is now an EXACT (eNodeB ID + Local Cell ID) match against
+// `byCompound` (cells) or `byEnodebId`/`byNeName` (eNodeB files), inlined in
+// handleParse. The previous loose fallback chain via Local Cell ID was removed —
+// Local Cell IDs are not globally unique and wrongly absorbed unlisted cells.
+
+/* ------------------------------------------------------------------ */
+/* Bulk insert (dynamic columns, chunked multi-row INSERT)             */
+/* ------------------------------------------------------------------ */
+
+interface ColumnDef {
+  name: string
+  type: 'DOUBLE' | 'VARCHAR'
+}
+
+async function createTable(c: any, table: string, columns: ColumnDef[]) {
+  await execP(c, `DROP TABLE IF EXISTS ${table}`)
+  const cols = columns.map((col) => `"${col.name}" ${col.type}`).join(', ')
+  await execP(c, `CREATE TABLE ${table} (${cols})`)
+}
+
+async function insertRows(c: any, table: string, columns: ColumnDef[], rows: Record<string, unknown>[]) {
+  if (!rows.length) return
+  const C = columns.length
+  // DuckDB has no SQLite-style ~999 parameter cap, so batch far larger than the
+  // old `900 / C` (which collapsed to ~4 rows/statement for ~200-column data and
+  // produced ~100k separate auto-committed INSERTs). Bigger chunks + a single
+  // surrounding transaction cut statement count and commits by ~20-100x.
+  const rowsPerChunk = Math.max(1, Math.floor(16000 / C))
+  const placeholderRow = `(${columns.map(() => '?').join(',')})`
+  await execP(c, 'BEGIN TRANSACTION')
+  try {
+    for (let i = 0; i < rows.length; i += rowsPerChunk) {
+      const chunk = rows.slice(i, i + rowsPerChunk)
+      const sql = `INSERT INTO ${table} VALUES ${chunk.map(() => placeholderRow).join(',')}`
+      const params: unknown[] = []
+      for (const row of chunk) {
+        for (const col of columns) {
+          const v = row[col.name]
+          if (col.type === 'DOUBLE') params.push(v == null ? null : v)
+          else params.push(v == null ? null : String(v))
+        }
+      }
+      await allP(c, sql, params)
+    }
+    await execP(c, 'COMMIT')
+  } catch (err) {
+    await execP(c, 'ROLLBACK').catch(() => {})
+    throw err
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Module state preserved between IPC calls                            */
+/* ------------------------------------------------------------------ */
+
+const state = {
+  hasCell: false,
+  hasEnodeb: false,
+  hasMultiCluster: false,
+  counterColumns: [] as string[],
+  // Raw-export support: per-table counter sets and full cell↔clusters mapping
+  // (cell_counters only stores the *first* cluster, so the raw export needs the
+  // complete list to emit Cluster_1..Cluster_N columns).
+  cellTableCounters: [] as string[],
+  enodebTableCounters: [] as string[],
+  cellClusterMap: new Map<string, string[]>(), // `${enodeb_id}|${cell_id}` → clusters
+  enodebClusterMap: new Map<string, string[]>(), // `${enodeb_id}` → clusters
+  maxClusterCols: 1,
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler: kpi:parse                                                  */
+/* ------------------------------------------------------------------ */
+
+interface EnrichedRow {
+  [k: string]: number | string | null
+}
+
+async function readCsv(c: any, filePath: string): Promise<{ columns: string[]; rows: Record<string, unknown>[] }> {
+  const p = filePath.replace(/\\/g, '/').replace(/'/g, "''")
+  const rows = await allP(c, `SELECT * FROM read_csv_auto('${p}', header=true, all_varchar=true)`)
+  const columns = rows.length ? Object.keys(rows[0]) : []
+  return { columns, rows }
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-file parse cache (incremental re-parse)                         */
+/* ------------------------------------------------------------------ */
+
+/** Distinct cell/eNodeB → its full cluster list, replayed at combine time. */
+interface ClusterContrib {
+  enodeb_id: string
+  key2: string // cell_id (cell files) or ne_name (eNodeB files)
+  clusters: string[]
+}
+interface FileParse {
+  fileName: string
+  columns: string[]
+  preview: Record<string, unknown>[]
+  /** Enriched rows (meta + counters). Treated as immutable; combine clones them. */
+  rows: EnrichedRow[]
+  counterCols: string[]
+  clusterContribs: ClusterContrib[]
+  fMin: number
+  fMax: number
+  validCount: number
+  badTs: number
+  badCell: number
+  /** false if the CSV could not be read — such results are never cached. */
+  ok: boolean
+}
+interface CacheEntry {
+  mtimeMs: number
+  size: number
+  /** Cluster assignment depends on the Cell List, so its signature gates reuse. */
+  cellListSig: string
+  kind: 'cell' | 'enodeb'
+  data: FileParse
+}
+/** Keyed by OS path; survives across parses (data lives in JS heap, not DuckDB). */
+const fileParseCache = new Map<string, CacheEntry>()
+
+/** Fast 32-bit string hash (djb2) for the Cell List signature. */
+function hashStr(s: string): string {
+  let h = 5381
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0
+  return String(h >>> 0)
+}
+function statOf(filePath: string): { mtimeMs: number; size: number } | null {
+  try {
+    const st = fs.statSync(filePath)
+    return { mtimeMs: st.mtimeMs, size: st.size }
+  } catch {
+    return null
+  }
+}
+
+/** Read + enrich one Cell counter CSV (no global side effects; result cacheable). */
+async function enrichCellFile(
+  c: any,
+  filePath: string,
+  fileName: string,
+  idx: ReturnType<typeof buildCellListIndex>,
+  hasCellList: boolean,
+  logs: LogEntry[],
+  emit: (p: number, f: string) => void,
+): Promise<FileParse> {
+  let badTs = 0
+  let badCell = 0
+  let validCount = 0
+  let fMin = Infinity
+  let fMax = -Infinity
+  let columns: string[] = []
+  let preview: Record<string, unknown>[] = []
+  let ok = true
+  const rowsMap = new Map<string, EnrichedRow>()
+  const contribMap = new Map<string, ClusterContrib>()
+  const counterColsSet = new Set<string>()
+  try {
+    emit(5, fileName)
+    const res = await readCsv(c, filePath)
+    columns = res.columns
+    preview = res.rows.slice(0, 5)
+    emit(55, fileName)
+    const lower = colsLowerIndex(columns)
+    const timeKey = findTimeKey(lower)
+    const neKey = lower['ne name']
+    const clusterKey = lower['cluster']
+    // Radio technology is fixed per file (4G/5G/2G), detected from its columns.
+    const system = detectSystem(lower)
+    log(logs, 'info', `${fileName}: detected ${system.toUpperCase()} cell format.`)
+    const counterCols = columns.filter((col) => {
+      const lc = col.toLowerCase()
+      return !NON_COUNTER.has(lc) && !META_FIELDS.has(lc)
+    })
+    for (const col of counterCols) counterColsSet.add(col)
+    for (const raw of res.rows) {
+      const ts = timeKey ? parseTimestamp(raw[timeKey]) : null
+      if (ts == null) {
+        badTs++
+        continue
+      }
+      const neName = neKey ? String(raw[neKey] ?? '').trim() : ''
+      const cell = resolveCell(raw, lower, neName, system)
+      if (!cell) {
+        badCell++
+        continue
+      }
+      const rowCluster = clusterKey ? String(raw[clusterKey] ?? '').trim() : ''
+      const listClusters = hasCellList
+        ? idx.byCompound.get(`${cell.enodeb_id}|${cell.cell_id}`) ?? []
+        : rowCluster
+          ? [rowCluster]
+          : []
+      const cellCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
+      const cluster = cellCl[0]
+      const cellKey = `${cell.enodeb_id}|${cell.cell_id}`
+      if (!contribMap.has(cellKey)) contribMap.set(cellKey, { enodeb_id: cell.enodeb_id, key2: cell.cell_id, clusters: cellCl })
+
+      const entity_cell = cell.cell_name || cell.cell_id || '(unknown cell)'
+      const entity_enodeb = cell.enodeb_name || cell.enodeb_id || '(unknown eNodeB)'
+      const entity_cluster = cluster
+
+      const key = `${cell.enodeb_id}|${cell.cell_id}|${ts}`
+      let row = rowsMap.get(key)
+      if (!row) {
+        row = {
+          ts,
+          cell_name: cell.cell_name,
+          cell_id: cell.cell_id,
+          enodeb_id: cell.enodeb_id,
+          enodeb_name: cell.enodeb_name,
+          cell_type: cell.cell_type,
+          cluster,
+          entity_cell,
+          entity_enodeb,
+          entity_cluster,
+        }
+        rowsMap.set(key, row)
+      }
+      for (const col of counterCols) row[col] = numOrNull(raw[col])
+      validCount++
+      if (ts < fMin) fMin = ts
+      if (ts > fMax) fMax = ts
+    }
+  } catch (err) {
+    ok = false
+    log(logs, 'error', `${fileName}: failed to read CSV — ${(err as Error).message}`)
+  }
+  if (badTs) log(logs, 'warning', `${fileName}: ${badTs} rows skipped (unrecognized timestamp).`)
+  if (badCell) log(logs, 'warning', `${fileName}: ${badCell} rows skipped (unrecognized Cell column).`)
+  log(logs, 'info', `${fileName}: ${validCount} valid Cell rows processed.`)
+  return {
+    fileName,
+    columns,
+    preview,
+    rows: Array.from(rowsMap.values()),
+    counterCols: Array.from(counterColsSet),
+    clusterContribs: Array.from(contribMap.values()),
+    fMin,
+    fMax,
+    validCount,
+    badTs,
+    badCell,
+    ok,
+  }
+}
+
+/** Read + enrich one eNodeB counter CSV (no global side effects; result cacheable). */
+async function enrichEnodebFile(
+  c: any,
+  filePath: string,
+  fileName: string,
+  idx: ReturnType<typeof buildCellListIndex>,
+  hasCellList: boolean,
+  logs: LogEntry[],
+  emit: (p: number, f: string) => void,
+): Promise<FileParse> {
+  let badTs = 0
+  let validCount = 0
+  let fMin = Infinity
+  let fMax = -Infinity
+  let columns: string[] = []
+  let preview: Record<string, unknown>[] = []
+  let ok = true
+  const rowsMap = new Map<string, EnrichedRow>()
+  const contribMap = new Map<string, ClusterContrib>()
+  const counterColsSet = new Set<string>()
+  try {
+    emit(5, fileName)
+    const res = await readCsv(c, filePath)
+    columns = res.columns
+    preview = res.rows.slice(0, 5)
+    emit(55, fileName)
+    const lower = colsLowerIndex(columns)
+    const timeKey = findTimeKey(lower)
+    const enbKey = lower['enodeb id'] ?? lower['enodeb_id']
+    const neKey = lower['ne name'] ?? lower['ne_name']
+    const clusterKey = lower['cluster']
+    const counterCols = columns.filter((col) => {
+      const lc = col.toLowerCase()
+      return !NON_COUNTER.has(lc) && !META_FIELDS.has(lc)
+    })
+    for (const col of counterCols) counterColsSet.add(col)
+    for (const raw of res.rows) {
+      const ts = timeKey ? parseTimestamp(raw[timeKey]) : null
+      if (ts == null) {
+        badTs++
+        continue
+      }
+      const enodeb_id = enbKey ? String(raw[enbKey] ?? '').trim() : ''
+      const ne_name = neKey ? String(raw[neKey] ?? '').trim() : ''
+      const rowCluster = clusterKey ? String(raw[clusterKey] ?? '').trim() : ''
+      const listClusters = hasCellList
+        ? idx.byEnodebId.get(enodeb_id) || idx.byNeName.get(ne_name) || []
+        : rowCluster
+          ? [rowCluster]
+          : []
+      const enbCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
+      const cluster = enbCl[0]
+      if (!contribMap.has(enodeb_id)) contribMap.set(enodeb_id, { enodeb_id, key2: ne_name, clusters: enbCl })
+
+      const entity_enodeb = ne_name || enodeb_id || '(unknown eNodeB)'
+      const entity_cluster = cluster
+
+      const key = `${enodeb_id}|${ts}`
+      let eRow = rowsMap.get(key)
+      if (!eRow) {
+        eRow = { ts, enodeb_id, ne_name, cluster, entity_enodeb, entity_cluster }
+        rowsMap.set(key, eRow)
+      }
+      for (const col of counterCols) eRow[col] = numOrNull(raw[col])
+      validCount++
+      if (ts < fMin) fMin = ts
+      if (ts > fMax) fMax = ts
+    }
+  } catch (err) {
+    ok = false
+    log(logs, 'error', `${fileName}: failed to read CSV — ${(err as Error).message}`)
+  }
+  if (badTs) log(logs, 'warning', `${fileName}: ${badTs} rows skipped (unrecognized timestamp).`)
+  log(logs, 'info', `${fileName}: ${validCount} valid eNodeB rows processed.`)
+  return {
+    fileName,
+    columns,
+    preview,
+    rows: Array.from(rowsMap.values()),
+    counterCols: Array.from(counterColsSet),
+    clusterContribs: Array.from(contribMap.values()),
+    fMin,
+    fMax,
+    validCount,
+    badTs,
+    badCell: 0,
+    ok,
+  }
+}
+
+/**
+ * Resolve one counter file to its parsed result, reusing the cache when the file
+ * is unchanged (same path + mtime + size) and the Cell List signature matches.
+ * This is what lets an already-parsed file be skipped when a *different* file is
+ * re-uploaded (the user's incremental-parse scenario).
+ */
+async function getFileParse(
+  c: any,
+  kind: 'cell' | 'enodeb',
+  filePath: string,
+  idx: ReturnType<typeof buildCellListIndex>,
+  hasCellList: boolean,
+  cellListSig: string,
+  logs: LogEntry[],
+  emit: (p: number, f: string) => void,
+): Promise<FileParse> {
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  const st = statOf(filePath)
+  const cached = fileParseCache.get(filePath)
+  if (st && cached && cached.kind === kind && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.cellListSig === cellListSig) {
+    emit(100, fileName)
+    log(logs, 'info', `${fileName}: served from cache (not re-parsed).`)
+    return cached.data
+  }
+  const data =
+    kind === 'cell'
+      ? await enrichCellFile(c, filePath, fileName, idx, hasCellList, logs, emit)
+      : await enrichEnodebFile(c, filePath, fileName, idx, hasCellList, logs, emit)
+  emit(100, fileName)
+  if (st && data.ok) fileParseCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, cellListSig, kind, data })
+  return data
+}
+
+async function handleParse(event: IpcMainInvokeEvent, req: {
+  requestId: string
+  cellFilePaths: string[]
+  enodebFilePaths: string[]
+  cellList: CellListRow[]
+}) {
+  const logs: LogEntry[] = []
+  const c = resetDb()
+  const idx = buildCellListIndex(req.cellList ?? [])
+  // When a Cell List is loaded it is the sole source of truth for cluster
+  // membership (exact match). Only when none is provided do we fall back to the
+  // counter CSV's own `cluster` column.
+  const hasCellList = (req.cellList?.length ?? 0) > 0
+  // Cluster assignment depends on the Cell List, so changing it invalidates every
+  // cached file; an unchanged Cell List keeps prior files cached.
+  const cellListSig = hashStr(JSON.stringify(req.cellList ?? []))
+
+  // Drop cache entries for files no longer referenced (removed/replaced).
+  const activePaths = new Set([...req.cellFilePaths, ...req.enodebFilePaths])
+  for (const k of Array.from(fileParseCache.keys())) if (!activePaths.has(k)) fileParseCache.delete(k)
+
+  const emit = (progress: number, fileName: string) =>
+    event.sender.send('kpi:parseProgress', { progress, fileName })
+
+  const cellCounterCols = new Set<string>()
+  const enodebCounterCols = new Set<string>()
+  const clusters = new Set<string>()
+  const enodebs = new Set<string>()
+  const cells = new Set<string>()
+  const cellMeta: unknown[] = []
+  const enodebMeta: unknown[] = []
+  let globalMin = Infinity
+  let globalMax = -Infinity
+
+  // Cell↔cluster mapping (for multi-cluster JOIN) + per-cell distinct tracking.
+  const cellClusters: { enodeb_id: string; cell_id: string; cluster: string }[] = []
+  const ccSeen = new Set<string>()
+  const cellClusterSet = new Map<string, Set<string>>()
+  state.hasMultiCluster = false
+  const addCellCluster = (enodeb_id: string, cell_id: string, cluster: string) => {
+    if (!cluster) return
+    clusters.add(cluster)
+    const cellKey = `${enodeb_id}|${cell_id}`
+    let set = cellClusterSet.get(cellKey)
+    if (!set) cellClusterSet.set(cellKey, (set = new Set()))
+    set.add(cluster)
+    if (set.size > 1) state.hasMultiCluster = true
+    const key = `${cellKey}|${cluster}`
+    if (ccSeen.has(key)) return
+    ccSeen.add(key)
+    cellClusters.push({ enodeb_id, cell_id, cluster })
+  }
+  for (const r of req.cellList ?? []) for (const cl of r.clusters ?? []) addCellCluster(r.enodeb_id, r.cell_id, cl)
+
+  // ---- Cell counter files (cached per file, combined here) ----
+  const cellRowsMap = new Map<string, EnrichedRow>()
+  for (const filePath of req.cellFilePaths) {
+    const fr = await getFileParse(c, 'cell', filePath, idx, hasCellList, cellListSig, logs, emit)
+    for (const col of fr.counterCols) cellCounterCols.add(col)
+    for (const row of fr.rows) {
+      const key = `${row.enodeb_id}|${row.cell_id}|${row.ts}`
+      let existing = cellRowsMap.get(key)
+      if (!existing) {
+        // Clone so the cached row objects stay immutable across re-parses
+        // (combine merge + eNodeB inheritance mutate the combined rows).
+        existing = { ...row }
+        cellRowsMap.set(key, existing)
+        enodebs.add(row.entity_enodeb as string)
+        cells.add(row.entity_cell as string)
+      } else {
+        for (const col of fr.counterCols) existing[col] = row[col]
+      }
+    }
+    for (const ct of fr.clusterContribs) for (const cl of ct.clusters) addCellCluster(ct.enodeb_id, ct.key2, cl)
+    if (fr.fMin < globalMin) globalMin = fr.fMin
+    if (fr.fMax > globalMax) globalMax = fr.fMax
+    cellMeta.push({
+      fileName: fr.fileName,
+      rowCount: fr.validCount,
+      columns: fr.columns,
+      preview: fr.preview,
+      minTs: Number.isFinite(fr.fMin) ? fr.fMin : null,
+      maxTs: Number.isFinite(fr.fMax) ? fr.fMax : null,
+    })
+  }
+
+  // ---- eNodeB counter files (cached per file, combined here) ----
+  const enodebRowsMap = new Map<string, EnrichedRow>()
+  // All clusters seen per eNodeB (for the raw export's Cluster_1..N columns).
+  const enbClusterSet = new Map<string, Set<string>>()
+  for (const filePath of req.enodebFilePaths) {
+    const fr = await getFileParse(c, 'enodeb', filePath, idx, hasCellList, cellListSig, logs, emit)
+    for (const col of fr.counterCols) enodebCounterCols.add(col)
+    for (const row of fr.rows) {
+      const key = `${row.enodeb_id}|${row.ts}`
+      let existing = enodebRowsMap.get(key)
+      if (!existing) {
+        existing = { ...row }
+        enodebRowsMap.set(key, existing)
+        enodebs.add(row.entity_enodeb as string)
+      } else {
+        for (const col of fr.counterCols) existing[col] = row[col]
+      }
+    }
+    for (const ct of fr.clusterContribs) {
+      let eset = enbClusterSet.get(ct.enodeb_id)
+      if (!eset) enbClusterSet.set(ct.enodeb_id, (eset = new Set()))
+      for (const cl of ct.clusters) {
+        clusters.add(cl)
+        eset.add(cl)
+      }
+    }
+    if (fr.fMin < globalMin) globalMin = fr.fMin
+    if (fr.fMax > globalMax) globalMax = fr.fMax
+    enodebMeta.push({
+      fileName: fr.fileName,
+      rowCount: fr.validCount,
+      columns: fr.columns,
+      preview: fr.preview,
+      minTs: Number.isFinite(fr.fMin) ? fr.fMin : null,
+      maxTs: Number.isFinite(fr.fMax) ? fr.fMax : null,
+    })
+  }
+
+  // ---- Inheritance: eNodeB counters → existing cell rows (by enodeb_id + hour) ----
+  if (enodebRowsMap.size && cellRowsMap.size) {
+    const enodebByKey = new Map<string, EnrichedRow>()
+    for (const e of enodebRowsMap.values()) enodebByKey.set(`${e.enodeb_id}|${floorToHour(e.ts as number)}`, e)
+    let merged = 0
+    for (const cell of cellRowsMap.values()) {
+      const e = enodebByKey.get(`${cell.enodeb_id}|${floorToHour(cell.ts as number)}`)
+      if (!e) continue
+      for (const [k, v] of Object.entries(e)) {
+        if (META_FIELDS.has(k.toLowerCase())) continue
+        if (cell[k] === undefined) cell[k] = v
+      }
+      merged++
+    }
+    if (merged) log(logs, 'info', `eNodeB counter inheritance applied to ${merged} Cell rows.`)
+  }
+
+  // ---- Build DuckDB tables ----
+  const counterColumns = Array.from(new Set([...cellCounterCols, ...enodebCounterCols])).sort()
+  state.counterColumns = counterColumns
+  state.hasCell = cellRowsMap.size > 0
+  state.hasEnodeb = enodebRowsMap.size > 0
+
+  // Persist raw-export lookups (counter sets per table + full cluster lists).
+  state.cellTableCounters = counterColumns
+  state.enodebTableCounters = Array.from(enodebCounterCols).sort()
+  state.cellClusterMap = new Map(Array.from(cellClusterSet, ([k, v]) => [k, Array.from(v)]))
+  state.enodebClusterMap = new Map(Array.from(enbClusterSet, ([k, v]) => [k, Array.from(v)]))
+  let maxCl = 1
+  for (const v of cellClusterSet.values()) if (v.size > maxCl) maxCl = v.size
+  for (const v of enbClusterSet.values()) if (v.size > maxCl) maxCl = v.size
+  state.maxClusterCols = Math.min(Math.max(maxCl, 1), 5)
+
+  const CELL_META: ColumnDef[] = [
+    { name: 'ts', type: 'DOUBLE' },
+    { name: 'cell_name', type: 'VARCHAR' },
+    { name: 'cell_id', type: 'VARCHAR' },
+    { name: 'enodeb_id', type: 'VARCHAR' },
+    { name: 'enodeb_name', type: 'VARCHAR' },
+    { name: 'cell_type', type: 'VARCHAR' },
+    { name: 'cluster', type: 'VARCHAR' },
+    { name: 'entity_cell', type: 'VARCHAR' },
+    { name: 'entity_enodeb', type: 'VARCHAR' },
+    { name: 'entity_cluster', type: 'VARCHAR' },
+  ]
+  const cellColumns: ColumnDef[] = [
+    ...CELL_META,
+    ...Array.from(new Set([...cellCounterCols, ...enodebCounterCols])).sort().map((n) => ({ name: n, type: 'DOUBLE' as const })),
+  ]
+  await createTable(c, 'cell_counters', cellColumns)
+  await insertRows(c, 'cell_counters', cellColumns, Array.from(cellRowsMap.values()))
+
+  const ENB_META: ColumnDef[] = [
+    { name: 'ts', type: 'DOUBLE' },
+    { name: 'enodeb_id', type: 'VARCHAR' },
+    { name: 'ne_name', type: 'VARCHAR' },
+    { name: 'cluster', type: 'VARCHAR' },
+    { name: 'entity_enodeb', type: 'VARCHAR' },
+    { name: 'entity_cluster', type: 'VARCHAR' },
+  ]
+  const enbColumns: ColumnDef[] = [
+    ...ENB_META,
+    ...Array.from(enodebCounterCols).sort().map((n) => ({ name: n, type: 'DOUBLE' as const })),
+  ]
+  await createTable(c, 'enodeb_counters', enbColumns)
+  await insertRows(c, 'enodeb_counters', enbColumns, Array.from(enodebRowsMap.values()))
+
+  // cell_clusters only needed for the multi-cluster JOIN path.
+  await createTable(c, 'cell_clusters', [
+    { name: 'enodeb_id', type: 'VARCHAR' },
+    { name: 'cell_id', type: 'VARCHAR' },
+    { name: 'cluster', type: 'VARCHAR' },
+  ])
+  if (state.hasMultiCluster) {
+    await insertRows(c, 'cell_clusters', [
+      { name: 'enodeb_id', type: 'VARCHAR' },
+      { name: 'cell_id', type: 'VARCHAR' },
+      { name: 'cluster', type: 'VARCHAR' },
+    ], cellClusters)
+  }
+
+  // Unique cells per cluster (cells that actually appear in the data). With
+  // multi-cluster membership a cell counts toward every cluster it belongs to,
+  // so use the cell_clusters JOIN; otherwise entity_cluster (first/only cluster).
+  const clusterCellCounts: Record<string, number> = {}
+  if (state.hasCell) {
+    const rows = state.hasMultiCluster
+      ? await allP(c, `SELECT cc.cluster AS cl, COUNT(DISTINCT co.entity_cell) AS n
+                       FROM cell_counters co JOIN cell_clusters cc
+                         ON co.enodeb_id = cc.enodeb_id AND co.cell_id = cc.cell_id
+                       GROUP BY cc.cluster`)
+      : await allP(c, `SELECT entity_cluster AS cl, COUNT(DISTINCT entity_cell) AS n
+                       FROM cell_counters GROUP BY entity_cluster`)
+    for (const r of rows) clusterCellCounts[String(r.cl)] = Number(r.n)
+  }
+
+  return {
+    cellMeta,
+    enodebMeta,
+    counterColumns,
+    clusters: Array.from(clusters).sort(),
+    enodebs: Array.from(enodebs).sort(),
+    cells: Array.from(cells).sort(),
+    clusterCellCounts,
+    rowCount: cellRowsMap.size + enodebRowsMap.size,
+    minTs: Number.isFinite(globalMin) ? globalMin : null,
+    maxTs: Number.isFinite(globalMax) ? globalMax : null,
+    logs,
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Query context (mirrors buildCtx in the web worker)                  */
+/* ------------------------------------------------------------------ */
+
+type ScopeFilter = 'all' | 'cluster' | 'enodeb' | 'cell'
+interface QueryCtx {
+  from: string
+  tsCol: string
+  clusterCol: string
+  entityCol: string // "" for scope=all
+}
+
+function buildCtx(scope: ScopeFilter, cluster: string): QueryCtx {
+  const clusterActive = !!cluster && cluster !== 'all'
+
+  if (scope === 'enodeb' && state.hasEnodeb) {
+    return { from: 'enodeb_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol: 'entity_enodeb' }
+  }
+  if (!state.hasCell) {
+    const entityCol = scope === 'enodeb' ? 'entity_enodeb' : scope === 'cluster' ? 'entity_cluster' : ''
+    return { from: 'enodeb_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol }
+  }
+  if ((scope === 'cluster' || clusterActive) && state.hasMultiCluster) {
+    const entityCol =
+      scope === 'cluster' ? 'cc.cluster' : scope === 'cell' ? 'co.entity_cell' : scope === 'enodeb' ? 'co.entity_enodeb' : ''
+    return {
+      from: 'cell_counters co JOIN cell_clusters cc ON co.enodeb_id = cc.enodeb_id AND co.cell_id = cc.cell_id',
+      tsCol: 'co.ts',
+      clusterCol: 'cc.cluster',
+      entityCol,
+    }
+  }
+  const entityCol =
+    scope === 'cell' ? 'entity_cell' : scope === 'enodeb' ? 'entity_enodeb' : scope === 'cluster' ? 'entity_cluster' : ''
+  return { from: 'cell_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol }
+}
+
+function whereClause(
+  ctx: QueryCtx,
+  win: { startTs: number; endTs: number },
+  cluster: string,
+  scope: ScopeFilter,
+  scopeSel: string[],
+  tsFilter?: number[] | null
+): string {
+  const parts = [`${ctx.tsCol} >= ${win.startTs}`, `${ctx.tsCol} < ${win.endTs}`]
+  if (cluster && cluster !== 'all') parts.push(`${ctx.clusterCol} = ${sqlStr(cluster)}`)
+  if (scope !== 'all' && scopeSel.length && ctx.entityCol) {
+    parts.push(`${ctx.entityCol} IN (${scopeSel.map(sqlStr).join(',')})`)
+  }
+  // Busy-hour restriction: only the chosen peak hours (epoch-ms, per day). An
+  // empty list means "no busy hour found" → match nothing (NOT all rows).
+  if (tsFilter) {
+    parts.push(tsFilter.length ? `${ctx.tsCol} IN (${tsFilter.join(',')})` : '1 = 0')
+  }
+  return parts.join(' AND ')
+}
+
+interface KpiFormula {
+  kpi_id: string
+  display_name: string
+  unit: string
+  direction: 'UP' | 'DOWN'
+  order: number
+  sql_formula: string
+}
+function kpiSelectExprs(kpis: KpiFormula[]): string {
+  return kpis.map((k, i) => `(${autoQuoteFormula(k.sql_formula, state.counterColumns)}) AS k${i}`).join(', ')
+}
+
+/** Aggregate every KPI by scope entity for one window → Map<kpiId, Map<entity,val>>. */
+async function aggregateEntity(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], win: { startTs: number; endTs: number }, tsFilter?: number[] | null): Promise<Map<string, Map<string, number | null>>> {
+  const result = new Map<string, Map<string, number | null>>()
+  for (const k of kpis) result.set(k.kpi_id, new Map())
+  if (!kpis.length) return result
+  const ctx = buildCtx(scope, cluster)
+  const where = whereClause(ctx, win, cluster, scope, scopeSel, tsFilter)
+  const exprs = kpiSelectExprs(kpis)
+  if (scope === 'all' || !ctx.entityCol) {
+    const rows = await allP(c, `SELECT ${exprs} FROM ${ctx.from} WHERE ${where}`)
+    const row = rows[0] ?? {}
+    kpis.forEach((k, i) => result.get(k.kpi_id)!.set('ALL', cleanNumber(row[`k${i}`])))
+  } else {
+    const rows = await allP(c, `SELECT ${ctx.entityCol} AS entity, ${exprs} FROM ${ctx.from} WHERE ${where} GROUP BY ${ctx.entityCol}`)
+    for (const row of rows) {
+      const entity = String(row.entity)
+      kpis.forEach((k, i) => result.get(k.kpi_id)!.set(entity, cleanNumber(row[`k${i}`])))
+    }
+  }
+  return result
+}
+
+/** Per-hour aggregate of every KPI across the (filtered) scope → Map<kpiId, Map<ts,val>>. */
+async function aggregateHour(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], win: { startTs: number; endTs: number }, tsFilter?: number[] | null): Promise<Map<string, Map<number, number | null>>> {
+  const result = new Map<string, Map<number, number | null>>()
+  for (const k of kpis) result.set(k.kpi_id, new Map())
+  if (!kpis.length) return result
+  const ctx = buildCtx(scope, cluster)
+  const where = whereClause(ctx, win, cluster, scope, scopeSel, tsFilter)
+  const exprs = kpiSelectExprs(kpis)
+  const rows = await allP(c, `SELECT ${ctx.tsCol} AS t, ${exprs} FROM ${ctx.from} WHERE ${where} GROUP BY ${ctx.tsCol} ORDER BY ${ctx.tsCol}`)
+  for (const row of rows) {
+    const t = Number(row.t)
+    kpis.forEach((k, i) => result.get(k.kpi_id)!.set(t, cleanNumber(row[`k${i}`])))
+  }
+  return result
+}
+
+/**
+ * Busy-hour (network busy hour) resolution: per local day inside `win`, pick the
+ * epoch-hour where the reference KPI — aggregated across the whole filtered scope
+ * (global, one value per hour) — is at its MAX. Returns the chosen peak `ts` per
+ * day (epoch-ms), sorted. Days with no/NULL reference data contribute nothing.
+ */
+async function busyHoursForWindow(
+  c: any,
+  scope: ScopeFilter,
+  scopeSel: string[],
+  cluster: string,
+  refKpi: KpiFormula,
+  win: { startTs: number; endTs: number }
+): Promise<number[]> {
+  const perHour = await aggregateHour(c, scope, scopeSel, cluster, [refKpi], win)
+  const tsMap = perHour.get(refKpi.kpi_id) ?? new Map<number, number | null>()
+  const bestByDay = new Map<number, { ts: number; val: number }>()
+  for (const [ts, v] of tsMap) {
+    if (v == null || !Number.isFinite(v)) continue
+    const day = localDayStart(ts)
+    const cur = bestByDay.get(day)
+    if (!cur || v > cur.val) bestByDay.set(day, { ts, val: v })
+  }
+  return Array.from(bestByDay.values(), (x) => x.ts).sort((a, b) => a - b)
+}
+
+/**
+ * Single scope-wide (global) value per KPI over `win` — the same aggregation the
+ * Timeline line uses, but collapsed to one bucket (GROUP BY nothing). With
+ * `tsFilter` it restricts to the busy hours. Returns Map<kpiId, value>.
+ */
+async function aggregateGlobalWindow(
+  c: any,
+  scope: ScopeFilter,
+  scopeSel: string[],
+  cluster: string,
+  kpis: KpiFormula[],
+  win: { startTs: number; endTs: number },
+  tsFilter?: number[] | null
+): Promise<Map<string, number | null>> {
+  const out = new Map<string, number | null>()
+  for (const k of kpis) out.set(k.kpi_id, null)
+  if (!kpis.length) return out
+  const ctx = buildCtx(scope, cluster)
+  const where = whereClause(ctx, win, cluster, scope, scopeSel, tsFilter)
+  const exprs = kpiSelectExprs(kpis)
+  const rows = await allP(c, `SELECT ${exprs} FROM ${ctx.from} WHERE ${where}`)
+  const row = rows[0] ?? {}
+  kpis.forEach((k, i) => out.set(k.kpi_id, cleanNumber(row[`k${i}`])))
+  return out
+}
+
+function trendOf(delta: number, direction: 'UP' | 'DOWN'): 'pos' | 'neg' | 'ntrl' {
+  if (Math.abs(delta) < 0.001) return 'ntrl'
+  const higherIsBetter = direction === 'UP'
+  return higherIsBetter ? (delta > 0 ? 'pos' : 'neg') : delta < 0 ? 'pos' : 'neg'
+}
+
+function hourBucketCount(maps: Map<string, Map<number, number | null>>): number {
+  const hours = new Set<number>()
+  for (const inner of maps.values()) for (const t of inner.keys()) hours.add(Math.floor(t / HOUR))
+  return hours.size
+}
+
+interface OverlaySeries {
+  labels: number[]
+  beforeData: (number | null)[]
+  afterData: (number | null)[]
+  unit: string
+  name: string
+}
+async function buildOverlaySeries(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], before: { startTs: number; endTs: number }, after: { startTs: number; endTs: number }, busyBefore?: number[] | null, busyAfter?: number[] | null) {
+  const series: Record<string, OverlaySeries> = {}
+  const bAll = await aggregateHour(c, scope, scopeSel, cluster, kpis, before, busyBefore)
+  const aAll = await aggregateHour(c, scope, scopeSel, cluster, kpis, after, busyAfter)
+  for (const kpi of kpis) {
+    const bMap = bAll.get(kpi.kpi_id) ?? new Map<number, number | null>()
+    const aMap = aAll.get(kpi.kpi_id) ?? new Map<number, number | null>()
+    const labels = Array.from(new Set([...bMap.keys(), ...aMap.keys()])).sort((x, y) => x - y)
+    series[kpi.kpi_id] = {
+      labels,
+      beforeData: labels.map((t) => (bMap.has(t) ? bMap.get(t)! : null)),
+      afterData: labels.map((t) => (aMap.has(t) ? aMap.get(t)! : null)),
+      unit: kpi.unit,
+      name: kpi.display_name,
+    }
+  }
+  return { overlaySeries: series, beforeHours: hourBucketCount(bAll), afterHours: hourBucketCount(aAll) }
+}
+
+/** Entity → cluster mapping (for reactive table filtering), via DISTINCT query. */
+async function buildClusterMap(c: any, scope: ScopeFilter): Promise<Record<string, string>> {
+  const map: Record<string, string> = {}
+  if (scope === 'cluster') {
+    const src = state.hasCell ? 'cell_counters' : 'enodeb_counters'
+    const rows = await allP(c, `SELECT DISTINCT entity_cluster FROM ${src}`)
+    for (const r of rows) map[String(r.entity_cluster)] = String(r.entity_cluster)
+  } else if (scope === 'cell' && state.hasCell) {
+    const rows = await allP(c, `SELECT DISTINCT entity_cell, cluster FROM cell_counters`)
+    for (const r of rows) if (!(String(r.entity_cell) in map)) map[String(r.entity_cell)] = String(r.cluster || '(no cluster)')
+  } else if (scope === 'enodeb') {
+    const src = state.hasEnodeb ? 'enodeb_counters' : 'cell_counters'
+    const rows = await allP(c, `SELECT DISTINCT entity_enodeb, cluster FROM ${src}`)
+    for (const r of rows) if (!(String(r.entity_enodeb) in map)) map[String(r.entity_enodeb)] = String(r.cluster || '(no cluster)')
+  }
+  return map
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler: kpi:query                                                  */
+/* ------------------------------------------------------------------ */
+
+async function handleQuery(event: IpcMainInvokeEvent, req: {
+  requestId: string
+  scopeFilter: ScopeFilter
+  scopeSel: string[]
+  kpis: KpiFormula[]
+  before: { startTs: number; endTs: number }
+  after: { startTs: number; endTs: number }
+  // (Daily/Busy-hour) optional; absent ⇒ legacy hourly behaviour.
+  granularity?: 'hourly' | 'daily'
+  dailyMode?: 'normal' | 'busyHour'
+  busyHourKpi?: KpiFormula | null
+}) {
+  const logs: LogEntry[] = []
+  const c = getConn()
+  const timings: Record<string, number> = {}
+  const t0 = performance.now()
+  let mark = t0
+  const lap = (label: string) => {
+    const now = performance.now()
+    timings[label] = +(now - mark).toFixed(1)
+    mark = now
+  }
+  const progress = (p: number, stage: string) => event.sender.send('kpi:queryProgress', { progress: p, stage })
+
+  // Busy-hour mode restricts every aggregation to each day's peak hour (network
+  // busy hour) of the reference KPI, computed per window. Table filtering uses
+  // cluster='all' to match the unfiltered Before/After table below.
+  const busy = req.granularity === 'daily' && req.dailyMode === 'busyHour' && !!req.busyHourKpi
+  let busyBefore: number[] | null = null
+  let busyAfter: number[] | null = null
+  if (busy && req.busyHourKpi) {
+    busyBefore = await busyHoursForWindow(c, req.scopeFilter, req.scopeSel, 'all', req.busyHourKpi, req.before)
+    busyAfter = await busyHoursForWindow(c, req.scopeFilter, req.scopeSel, 'all', req.busyHourKpi, req.after)
+    lap('busyHours')
+  }
+
+  const bAll = await aggregateEntity(c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.before, busyBefore)
+  lap('aggBefore')
+  progress(25, 'Aggregating Before period...')
+  const aAll = await aggregateEntity(c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.after, busyAfter)
+  lap('aggAfter')
+  progress(50, 'Aggregating After period...')
+
+  const tableRows: unknown[] = []
+  for (const kpi of req.kpis) {
+    const bMap = bAll.get(kpi.kpi_id) ?? new Map<string, number | null>()
+    const aMap = aAll.get(kpi.kpi_id) ?? new Map<string, number | null>()
+    const scopes = new Set<string>([...bMap.keys(), ...aMap.keys()])
+    for (const scope of scopes) {
+      const before = bMap.get(scope) ?? null
+      const after = aMap.get(scope) ?? null
+      if (before == null || after == null) continue
+      const delta = after - before
+      const deltaPct = before !== 0 ? (delta / Math.abs(before)) * 100 : 0
+      tableRows.push({
+        scope,
+        kpiId: kpi.kpi_id,
+        kpiName: kpi.display_name,
+        kpiOrder: kpi.order,
+        unit: kpi.unit,
+        before,
+        after,
+        delta,
+        deltaPct,
+        trend: trendOf(delta, kpi.direction),
+      })
+    }
+  }
+  lap('buildTable')
+
+  const { overlaySeries, beforeHours, afterHours } = await buildOverlaySeries(
+    c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.before, req.after, busyBefore, busyAfter
+  )
+  lap('overlay')
+  progress(75, 'Building chart series...')
+
+  const clusterMap = await buildClusterMap(c, req.scopeFilter)
+  lap('clusterMap')
+
+  if (!tableRows.length) log(logs, 'warning', 'No data within the selected time range.')
+  timings.total = +(performance.now() - t0).toFixed(1)
+  event.sender.send('kpi:perfTiming', { timings })
+  progress(100, 'Done')
+
+  return { tableRows, overlaySeries, clusterMap, beforeHours, afterHours, logs }
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler: kpi:chartOverlay                                           */
+/* ------------------------------------------------------------------ */
+
+async function handleChartOverlay(_event: IpcMainInvokeEvent, req: {
+  kpis: KpiFormula[]
+  scopeFilter: ScopeFilter
+  scopeSel: string[]
+  cluster: string
+  before: { startTs: number; endTs: number }
+  after: { startTs: number; endTs: number }
+}) {
+  const c = getConn()
+  const { overlaySeries } = await buildOverlaySeries(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.before, req.after)
+  return { overlaySeries }
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler: kpi:chartTimeline                                          */
+/* ------------------------------------------------------------------ */
+
+interface TimelineData {
+  labels: number[]
+  datasets: { label: string; data: (number | null)[] }[]
+  unit: string
+  name: string
+}
+// Timeline is now a single per-hour *aggregate* line across the (filtered) scope
+// — the same aggregation the overlay/Day-Compare use — over the chosen range.
+// The renderer recolours its segments by the Before/After windows, so no
+// per-entity breakdown is needed here.
+async function handleChartTimeline(_event: IpcMainInvokeEvent, req: {
+  kpis: KpiFormula[]
+  scopeFilter: ScopeFilter
+  scopeSel: string[]
+  cluster: string
+  range: { startTs: number; endTs: number }
+  // (Daily/Busy-hour) optional; absent ⇒ legacy per-hour line.
+  granularity?: 'hourly' | 'daily'
+  dailyMode?: 'normal' | 'busyHour'
+  busyHourKpi?: KpiFormula | null
+}) {
+  const c = getConn()
+  const timelineData: Record<string, TimelineData> = {}
+  if (!req.kpis.length) return { timelineData }
+
+  // Hourly (legacy): one global-aggregate point per hour across the range.
+  if (req.granularity !== 'daily') {
+    const perKpi = await aggregateHour(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.range)
+    for (const k of req.kpis) {
+      const tsMap = perKpi.get(k.kpi_id) ?? new Map<number, number | null>()
+      const labels = Array.from(tsMap.keys()).sort((a, b) => a - b)
+      timelineData[k.kpi_id] = {
+        labels,
+        datasets: [{ label: k.display_name, data: labels.map((t) => tsMap.get(t) ?? null) }],
+        unit: k.unit,
+        name: k.display_name,
+      }
+    }
+    return { timelineData }
+  }
+
+  // Daily: one global-aggregate point per local day. Normal = whole day; Busy
+  // hour = only that day's peak hour of the reference KPI. Labels are day-start
+  // ts (the renderer formats the x-axis as dates).
+  const busy = req.dailyMode === 'busyHour' && !!req.busyHourKpi
+  const days = enumLocalDays(req.range.startTs, req.range.endTs)
+  const perKpiDay: Record<string, Map<number, number | null>> = {}
+  for (const k of req.kpis) perKpiDay[k.kpi_id] = new Map()
+  for (const dayTs of days) {
+    const win = { startTs: Math.max(dayTs, req.range.startTs), endTs: Math.min(localDayEnd(dayTs), req.range.endTs) }
+    let tsFilter: number[] | null = null
+    if (busy && req.busyHourKpi) {
+      tsFilter = await busyHoursForWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.busyHourKpi, win)
+    }
+    const vals = await aggregateGlobalWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, win, tsFilter)
+    for (const k of req.kpis) perKpiDay[k.kpi_id].set(dayTs, vals.get(k.kpi_id) ?? null)
+  }
+  for (const k of req.kpis) {
+    const labels = days
+    timelineData[k.kpi_id] = {
+      labels,
+      datasets: [{ label: k.display_name, data: labels.map((d) => perKpiDay[k.kpi_id].get(d) ?? null) }],
+      unit: k.unit,
+      name: k.display_name,
+    }
+  }
+  return { timelineData }
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler: kpi:chartDayCompare                                        */
+/* ------------------------------------------------------------------ */
+
+interface DayCompareData {
+  /** Hour-of-day buckets, always [0..23]. */
+  hours: number[]
+  /** One series per selected day; `data[h]` is the value at hour-of-day `h`. */
+  datasets: { label: string; dayTs: number; data: (number | null)[] }[]
+  unit: string
+  name: string
+}
+
+/**
+ * Hour-of-day comparison across selected days for each KPI. Reuses the same
+ * per-hour aggregation (and therefore the same cluster/scope filtering) as the
+ * overlay chart, then folds each day's hourly buckets onto a shared 0–23 axis so
+ * every selected day becomes its own line.
+ *
+ * Assumes hourly data (one row per hour), matching the rest of the app: each
+ * (day, hour-of-day) maps to exactly one aggregated timestamp.
+ */
+async function handleChartDayCompare(_event: IpcMainInvokeEvent, req: {
+  kpis: KpiFormula[]
+  scopeFilter: ScopeFilter
+  scopeSel: string[]
+  cluster: string
+  days: { startTs: number; endTs: number; label: string }[]
+}) {
+  const c = getConn()
+  const dayCompareData: Record<string, DayCompareData> = {}
+  if (!req.kpis.length || !req.days.length) return { dayCompareData }
+
+  const hours = Array.from({ length: 24 }, (_, i) => i)
+  for (const k of req.kpis) {
+    dayCompareData[k.kpi_id] = { hours, datasets: [], unit: k.unit, name: k.display_name }
+  }
+
+  const days = [...req.days].sort((a, b) => a.startTs - b.startTs)
+  for (const day of days) {
+    const perKpi = await aggregateHour(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, {
+      startTs: day.startTs,
+      endTs: day.endTs,
+    })
+    for (const k of req.kpis) {
+      const tsMap = perKpi.get(k.kpi_id) ?? new Map<number, number | null>()
+      const data: (number | null)[] = new Array(24).fill(null)
+      for (const [ts, v] of tsMap) {
+        const h = new Date(ts).getHours()
+        if (h >= 0 && h < 24) data[h] = v
+      }
+      dayCompareData[k.kpi_id].datasets.push({ label: day.label, dayTs: day.startTs, data })
+    }
+  }
+  return { dayCompareData }
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler: kpi:exportRaw                                              */
+/* ------------------------------------------------------------------ */
+
+/** Quote a CSV field if it contains a delimiter, quote, or newline. */
+function csvEsc(v: unknown): string {
+  const s = v == null ? '' : String(v)
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
+/** Render an epoch-ms instant as a date-only `M/D/YYYY` in the machine's local
+ *  timezone. The time-of-day is carried separately by the export's `Hour`
+ *  column, so the export uses date-only here to avoid a redundant timestamp. */
+function fmtDate(ts: number): string {
+  const d = new Date(ts)
+  return `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}`
+}
+
+/** Write a chunk, honouring stream backpressure. */
+function writeChunk(ws: fs.WriteStream, str: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    ws.write(str, (err) => {
+      if (err) return reject(err)
+      if (ws.writableNeedDrain) ws.once('drain', () => resolve())
+      else resolve()
+    })
+  })
+}
+
+/**
+ * Dump enriched raw rows (one per cell/eNodeB per hour, with every joined
+ * counter column) for a day range straight to a CSV file on disk. Streaming the
+ * CSV from the main process avoids marshalling ~hundreds of thousands of rows ×
+ * ~200 columns across IPC.
+ *
+ * Columns: Date (M/D/YYYY), Hour (0–23), CellName, eNodeB_ID, CI, then
+ * Cluster_1..Cluster_N (all clusters the cell/eNodeB belongs to), then every
+ * counter column present in the table.
+ *
+ * When `busyHour` is set (Daily → Busy Hour mode), only each day's network busy
+ * hour is exported (one epoch-hour/day where `busyHourKpi` peaks across the whole
+ * source, MAX) — i.e. one row per cell/eNodeB per day, its `Hour` being that
+ * day's peak hour. Columns are otherwise identical to the full hourly export.
+ */
+async function handleExportRaw(event: IpcMainInvokeEvent, req: {
+  requestId: string
+  startTs: number
+  endTs: number
+  source: 'cell' | 'enodeb'
+  filePath: string
+  // (Busy hour) optional; absent ⇒ every hour in the day range is exported.
+  busyHour?: boolean
+  busyHourKpi?: KpiFormula | null
+}) {
+  const logs: LogEntry[] = []
+  const c = getConn()
+  const useCell = req.source === 'enodeb' ? false : state.hasCell
+
+  const counters = useCell ? state.cellTableCounters : state.enodebTableCounters
+  const nCl = state.maxClusterCols || 1
+  const clusterMap = useCell ? state.cellClusterMap : state.enodebClusterMap
+
+  const metaHeaders = useCell
+    ? ['Date', 'Hour', 'CellName', 'eNodeB_ID', 'CI']
+    : ['Date', 'Hour', 'eNodeB_ID', 'NE_Name']
+  const clusterHeaders = Array.from({ length: nCl }, (_, i) => `Cluster_${i + 1}`)
+  const header = [...metaHeaders, ...clusterHeaders, ...counters]
+
+  const baseCols = useCell ? ['ts', 'cell_name', 'enodeb_id', 'cell_id'] : ['ts', 'enodeb_id', 'ne_name']
+  const table = useCell ? 'cell_counters' : 'enodeb_counters'
+  const selectList = [...baseCols, ...counters].map((col) => `"${col}"`).join(', ')
+
+  // Busy-hour export: restrict to each day's network busy hour (global per day,
+  // MAX of the reference KPI over the matching table). An empty list means no
+  // busy hour found in range → export nothing (NOT every row).
+  let tsClause = `ts >= ${req.startTs} AND ts < ${req.endTs}`
+  if (req.busyHour && req.busyHourKpi) {
+    const busyTs = await busyHoursForWindow(
+      c,
+      useCell ? 'all' : 'enodeb',
+      [],
+      'all',
+      req.busyHourKpi,
+      { startTs: req.startTs, endTs: req.endTs }
+    )
+    tsClause += busyTs.length ? ` AND ts IN (${busyTs.join(',')})` : ' AND 1 = 0'
+  }
+  const sql = `SELECT ${selectList} FROM ${table} WHERE ${tsClause} ORDER BY ts`
+  const rows = await allP(c, sql)
+
+  const total = rows.length
+  const emit = (progress: number, rowsWritten: number) =>
+    event.sender.send('kpi:exportProgress', { progress, rowsWritten })
+
+  const ws = fs.createWriteStream(req.filePath, { encoding: 'utf-8' })
+  try {
+    let buf = header.map(csvEsc).join(',') + '\n'
+    const CHUNK = 2000
+    for (let i = 0; i < total; i++) {
+      const row = rows[i]
+      const ts = Number(row.ts)
+      const key = useCell ? `${str(row.enodeb_id)}|${str(row.cell_id)}` : str(row.enodeb_id)
+      const cls = clusterMap.get(key) ?? []
+      // A cell/eNodeB outside every defined cluster is flagged in *all* cluster
+      // columns as "Outside Cluster 1..N", so it is unmistakable in the export.
+      const isOutside = cls.length === 0 || (cls.length === 1 && cls[0] === OUTSIDE_CLUSTER)
+      const clusterVals = isOutside
+        ? Array.from({ length: nCl }, (_, j) => `Outside Cluster ${j + 1}`)
+        : Array.from({ length: nCl }, (_, j) => cls[j] ?? '')
+      const meta = useCell
+        ? [fmtDate(ts), d_hour(ts), row.cell_name, row.enodeb_id, row.cell_id]
+        : [fmtDate(ts), d_hour(ts), row.enodeb_id, row.ne_name]
+      const counterVals = counters.map((col) => {
+        const v = row[col]
+        return v == null ? '' : String(v)
+      })
+      buf += [...meta, ...clusterVals, ...counterVals].map(csvEsc).join(',') + '\n'
+      if ((i + 1) % CHUNK === 0) {
+        await writeChunk(ws, buf)
+        buf = ''
+        emit(Math.round(((i + 1) / total) * 100), i + 1)
+      }
+    }
+    if (buf) await writeChunk(ws, buf)
+    await new Promise<void>((resolve, reject) => ws.end((err?: Error | null) => (err ? reject(err) : resolve())))
+  } catch (err) {
+    ws.destroy()
+    throw err
+  }
+
+  emit(100, total)
+  log(logs, 'info', `Raw data export: ${total} rows × ${header.length} columns → ${req.filePath}`)
+  return { rowCount: total, columns: header.length, filePath: req.filePath, logs }
+}
+
+/** Hour-of-day (0–23) of an epoch-ms instant, in local time. */
+function d_hour(ts: number): number {
+  return new Date(ts).getHours()
+}
+
+/* ------------------------------------------------------------------ */
+/* Registration                                                        */
+/* ------------------------------------------------------------------ */
+
+export function registerDuckDBHandlers() {
+  ipcMain.handle('kpi:parse', (event, req) => handleParse(event, req))
+  ipcMain.handle('kpi:query', (event, req) => handleQuery(event, req))
+  ipcMain.handle('kpi:chartOverlay', (event, req) => handleChartOverlay(event, req))
+  ipcMain.handle('kpi:chartTimeline', (event, req) => handleChartTimeline(event, req))
+  ipcMain.handle('kpi:chartDayCompare', (event, req) => handleChartDayCompare(event, req))
+  ipcMain.handle('kpi:exportRaw', (event, req) => handleExportRaw(event, req))
+}
