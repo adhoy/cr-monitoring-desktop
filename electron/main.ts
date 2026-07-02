@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, session } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
@@ -22,6 +22,15 @@ function createWindow() {
   })
 
   win.once('ready-to-show', () => win.show())
+
+  // Hardening: the renderer only ever shows local app content. Deny popups and
+  // block navigation away from the app origin, so an injected link/script cannot
+  // load a remote page that would have access to the powerful preload IPC.
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (e, url) => {
+    const allowed = isDev ? url.startsWith('http://localhost:5173') : url.startsWith('file://')
+    if (!allowed) e.preventDefault()
+  })
 
   if (isDev) {
     win.loadURL('http://localhost:5173')
@@ -57,7 +66,11 @@ ipcMain.handle('kpi:readTextFile', async (_event, filePath: string) => {
 ipcMain.handle('kpi:writeTempFile', async (_event, name: string, content: string) => {
   const dir = path.join(os.tmpdir(), 'kpi-monitor')
   await fs.promises.mkdir(dir, { recursive: true })
-  const filePath = path.join(dir, name)
+  // Strip any directory components so `name` cannot traverse out of the temp dir
+  // (e.g. "../../evil.exe"). Only a plain file name is used.
+  const safeName = path.basename(name)
+  if (!safeName || safeName === '.' || safeName === '..') throw new Error('Invalid temp file name')
+  const filePath = path.join(dir, safeName)
   await fs.promises.writeFile(filePath, content, 'utf-8')
   return filePath
 })
@@ -70,6 +83,26 @@ ipcMain.handle('kpi:writeTextFile', async (_event, filePath: string, content: st
 })
 
 app.whenReady().then(() => {
+  // Content-Security-Policy for the packaged app (loaded over file://). Dev is
+  // left untouched so Vite HMR keeps working. Scripts/styles are all local and
+  // bundled; only Google Fonts are fetched cross-origin (style + font).
+  if (!isDev) {
+    session.defaultSession.webRequest.onHeadersReceived((details, cb) => {
+      cb({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self'; " +
+              "script-src 'self'; " +
+              "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+              "font-src 'self' https://fonts.gstatic.com; " +
+              "img-src 'self' data:; " +
+              "connect-src 'self'",
+          ],
+        },
+      })
+    })
+  }
   registerDuckDBHandlers()
   createWindow()
   app.on('activate', () => {

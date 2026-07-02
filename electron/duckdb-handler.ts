@@ -15,6 +15,17 @@ let conn: any = null
 function resetDb(): any {
   db = new (Database as any).Database(':memory:')
   conn = db.connect()
+  // Security hardening: stop DuckDB from auto-installing/loading extensions such
+  // as httpfs. This removes the network vector a malicious KPI formula could use
+  // to exfiltrate data (e.g. read_csv('https://…')). Core CSV parsing does not
+  // need any extension, so this does not affect read_csv_auto below. Best-effort:
+  // if the settings are unknown to this build we still proceed (the formula
+  // allowlist remains the primary guard).
+  try {
+    conn.exec('SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;', () => {})
+  } catch {
+    /* ignore — allowlist is the primary defence */
+  }
   return conn
 }
 
@@ -317,6 +328,36 @@ function autoQuoteFormula(formula: string, counterColumns: string[]): string {
     (m) => (m.startsWith('"') ? m : `"${m}"`),
   )
   return out
+}
+
+/**
+ * Functions a KPI formula may call. Only basic aggregation + a few pure scalar
+ * helpers are allowed — deliberately NOT DuckDB's file/network table functions
+ * (read_csv, read_text, read_blob, …) which a malicious Formula CSV could use to
+ * read local files or reach the network. Names are matched case-insensitively.
+ */
+const ALLOWED_FUNCS = new Set([
+  'SUM', 'AVG', 'MIN', 'MAX', 'COUNT', 'NULLIF', 'COALESCE', 'ABS', 'ROUND', 'GREATEST', 'LEAST',
+])
+
+/**
+ * Validate an ALREADY auto-quoted formula. `autoQuoteFormula` wraps every column
+ * name in "…", so after stripping quoted spans the only bare identifiers that can
+ * remain are function names — each must be in `ALLOWED_FUNCS`. Everything else
+ * (subqueries, statement separators `;`, file/network table functions, unknown
+ * identifiers referencing missing counters) is rejected. The leftover punctuation
+ * must be arithmetic/grouping only. This is what stops SQL injection through the
+ * `SQL Formula` column of a user-supplied Formula CSV.
+ */
+function isSafeQuotedFormula(quoted: string): boolean {
+  if (quoted.includes(';')) return false
+  const stripped = quoted.replace(/"[^"]*"/g, ' ')
+  const idents = stripped.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []
+  for (const id of idents) if (!ALLOWED_FUNCS.has(id.toUpperCase())) return false
+  // Remaining characters (after removing identifiers) must be numbers, decimal
+  // points, arithmetic operators, grouping parens/commas or whitespace only.
+  const rest = stripped.replace(/[A-Za-z_][A-Za-z0-9_]*/g, ' ')
+  return /^[\s0-9.+\-*/(),]*$/.test(rest)
 }
 
 /* ------------------------------------------------------------------ */
@@ -1018,7 +1059,44 @@ interface KpiFormula {
   sql_formula: string
 }
 function kpiSelectExprs(kpis: KpiFormula[]): string {
-  return kpis.map((k, i) => `(${autoQuoteFormula(k.sql_formula, state.counterColumns)}) AS k${i}`).join(', ')
+  return kpis
+    .map((k, i) => {
+      const q = autoQuoteFormula(k.sql_formula, state.counterColumns)
+      // A rejected formula becomes NULL (empty KPI) instead of injected SQL. The
+      // `k${i}` index is preserved so callers reading row[`k${i}`] stay aligned.
+      return isSafeQuotedFormula(q) ? `(${q}) AS k${i}` : `NULL AS k${i}`
+    })
+    .join(', ')
+}
+
+/** Display names of KPIs whose formula was rejected by the allowlist (for logs). */
+function blockedKpiNames(kpis: KpiFormula[]): string[] {
+  const out: string[] = []
+  for (const k of kpis) {
+    if (!isSafeQuotedFormula(autoQuoteFormula(k.sql_formula, state.counterColumns))) {
+      out.push(k.display_name || k.kpi_id)
+    }
+  }
+  return out
+}
+
+/* ------------------------------------------------------------------ */
+/* IPC input validation (types are not enforced across the IPC bridge) */
+/* ------------------------------------------------------------------ */
+
+/** Coerce an IPC value to a finite number, or throw — never let it reach raw SQL. */
+function finiteNum(v: unknown, label: string): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  if (!Number.isFinite(n)) throw new Error(`Invalid numeric value for ${label}`)
+  return n
+}
+/** Validate a {startTs,endTs} window from IPC (both interpolated into SQL). */
+function safeWin(win: { startTs: number; endTs: number } | undefined, label: string): { startTs: number; endTs: number } {
+  return { startTs: finiteNum(win?.startTs, `${label}.startTs`), endTs: finiteNum(win?.endTs, `${label}.endTs`) }
+}
+const SCOPE_VALUES = new Set<ScopeFilter>(['all', 'cluster', 'enodeb', 'cell'])
+function safeScope(s: unknown): ScopeFilter {
+  return SCOPE_VALUES.has(s as ScopeFilter) ? (s as ScopeFilter) : 'all'
 }
 
 /** Aggregate every KPI by scope entity for one window → Map<kpiId, Map<entity,val>>. */
@@ -1185,6 +1263,12 @@ async function handleQuery(event: IpcMainInvokeEvent, req: {
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
+  // Validate IPC inputs before any reach SQL string interpolation.
+  req.scopeFilter = safeScope(req.scopeFilter)
+  req.before = safeWin(req.before, 'before')
+  req.after = safeWin(req.after, 'after')
+  const blocked = blockedKpiNames(req.kpis ?? [])
+  if (blocked.length) log(logs, 'warning', `Blocked ${blocked.length} KPI formula(s) with disallowed SQL — treated as empty: ${blocked.join(', ')}`)
   const timings: Record<string, number> = {}
   const t0 = performance.now()
   let mark = t0
@@ -1271,6 +1355,9 @@ async function handleChartOverlay(_event: IpcMainInvokeEvent, req: {
   after: { startTs: number; endTs: number }
 }) {
   const c = getConn()
+  req.scopeFilter = safeScope(req.scopeFilter)
+  req.before = safeWin(req.before, 'before')
+  req.after = safeWin(req.after, 'after')
   const { overlaySeries } = await buildOverlaySeries(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.before, req.after)
   return { overlaySeries }
 }
@@ -1301,6 +1388,8 @@ async function handleChartTimeline(_event: IpcMainInvokeEvent, req: {
   busyHourKpi?: KpiFormula | null
 }) {
   const c = getConn()
+  req.scopeFilter = safeScope(req.scopeFilter)
+  req.range = safeWin(req.range, 'range')
   const timelineData: Record<string, TimelineData> = {}
   if (!req.kpis.length) return { timelineData }
 
@@ -1378,8 +1467,10 @@ async function handleChartDayCompare(_event: IpcMainInvokeEvent, req: {
   days: { startTs: number; endTs: number; label: string }[]
 }) {
   const c = getConn()
+  req.scopeFilter = safeScope(req.scopeFilter)
   const dayCompareData: Record<string, DayCompareData> = {}
   if (!req.kpis.length || !req.days.length) return { dayCompareData }
+  req.days = req.days.map((d) => ({ ...d, startTs: finiteNum(d.startTs, 'day.startTs'), endTs: finiteNum(d.endTs, 'day.endTs') }))
 
   const hours = Array.from({ length: 24 }, (_, i) => i)
   for (const k of req.kpis) {
@@ -1461,6 +1552,9 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
+  // startTs/endTs are interpolated straight into the WHERE clause — coerce them.
+  req.startTs = finiteNum(req.startTs, 'startTs')
+  req.endTs = finiteNum(req.endTs, 'endTs')
   const useCell = req.source === 'enodeb' ? false : state.hasCell
 
   const counters = useCell ? state.cellTableCounters : state.enodebTableCounters
