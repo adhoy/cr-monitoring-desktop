@@ -809,6 +809,15 @@ export function Sidebar() {
     window.addEventListener("pointerup", onUp);
   };
 
+  // Cell-scope cluster filter (session-local): narrows the Cells picker to the
+  // cells belonging to the chosen clusters. Empty selection = every cluster.
+  const [cellClusterFilter, setCellClusterFilter] = useState<string[]>([]);
+  const cellOptions = useMemo(() => {
+    if (!cellClusterFilter.length) return s.availCells;
+    const want = new Set(cellClusterFilter);
+    return s.availCells.filter((cell) => (s.cellClusterIndex[cell] ?? []).some((cl) => want.has(cl)));
+  }, [cellClusterFilter, s.availCells, s.cellClusterIndex]);
+
   const filesLoaded =
     (s.files.cell?.length ?? 0) +
     (s.files.enodeb?.length ?? 0) +
@@ -1090,7 +1099,18 @@ export function Sidebar() {
               <MultiSelect label="eNodeB" options={s.availENBs} selected={s.selENBs} onChange={s.setSelENBs} emptyMsg="Generate or upload data first" />
             )}
             {s.scopeFilter === "cell" && (
-              <MultiSelect label="Cells" options={s.availCells} selected={s.selCells} onChange={s.setSelCells} emptyMsg="Generate or upload data first" />
+              <>
+                {s.availClusters.length > 1 && (
+                  <MultiSelect
+                    label="Filter by Cluster"
+                    options={s.availClusters}
+                    selected={cellClusterFilter}
+                    onChange={setCellClusterFilter}
+                    counts={s.clusterCellCounts}
+                  />
+                )}
+                <MultiSelect label="Cells" options={cellOptions} selected={s.selCells} onChange={s.setSelCells} emptyMsg="Generate or upload data first" />
+              </>
             )}
           </div>
         )}

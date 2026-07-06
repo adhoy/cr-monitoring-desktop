@@ -74,6 +74,8 @@ interface Store {
   availCells: string[];
   /** Unique cell count per cluster (for the Scope → Clusters list). */
   clusterCellCounts: Record<string, number>;
+  /** entity_cell → clusters it belongs to (cell-scope cluster filter). */
+  cellClusterIndex: Record<string, string[]>;
   counterColumns: string[];
   rowCount: number;
   /** Parsed data extent (epoch ms), for defaulting the raw-export day range. */
@@ -209,6 +211,7 @@ export const useAppStore = create<Store>((set, get) => ({
   availENBs: [],
   availCells: [],
   clusterCellCounts: {},
+  cellClusterIndex: {},
   counterColumns: [],
   rowCount: 0,
   dataMinTs: null,
@@ -338,6 +341,7 @@ export const useAppStore = create<Store>((set, get) => ({
       availENBs: [],
       availCells: [],
       clusterCellCounts: {},
+      cellClusterIndex: {},
       counterColumns: [],
       rowCount: 0,
       dataMinTs: null,
@@ -469,6 +473,7 @@ export const useAppStore = create<Store>((set, get) => ({
         availENBs: res.enodebs,
         availCells: res.cells,
         clusterCellCounts: res.clusterCellCounts,
+        cellClusterIndex: res.cellClusterIndex,
         counterColumns: res.counterColumns,
         rowCount: res.rowCount,
         dataMinTs: res.minTs,

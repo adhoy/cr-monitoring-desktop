@@ -15,6 +15,17 @@ let conn: any = null
 function resetDb(): any {
   db = new (Database as any).Database(':memory:')
   conn = db.connect()
+  // Security hardening: stop DuckDB from auto-installing/loading extensions such
+  // as httpfs. This removes the network vector a malicious KPI formula could use
+  // to exfiltrate data (e.g. read_csv('https://…')). Core CSV parsing does not
+  // need any extension, so this does not affect read_csv_auto below. Best-effort:
+  // if the settings are unknown to this build we still proceed (the formula
+  // allowlist remains the primary guard).
+  try {
+    conn.exec('SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;', () => {})
+  } catch {
+    /* ignore — allowlist is the primary defence */
+  }
   return conn
 }
 
@@ -317,6 +328,36 @@ function autoQuoteFormula(formula: string, counterColumns: string[]): string {
     (m) => (m.startsWith('"') ? m : `"${m}"`),
   )
   return out
+}
+
+/**
+ * Functions a KPI formula may call. Only basic aggregation + a few pure scalar
+ * helpers are allowed — deliberately NOT DuckDB's file/network table functions
+ * (read_csv, read_text, read_blob, …) which a malicious Formula CSV could use to
+ * read local files or reach the network. Names are matched case-insensitively.
+ */
+const ALLOWED_FUNCS = new Set([
+  'SUM', 'AVG', 'MIN', 'MAX', 'COUNT', 'NULLIF', 'COALESCE', 'ABS', 'ROUND', 'GREATEST', 'LEAST',
+])
+
+/**
+ * Validate an ALREADY auto-quoted formula. `autoQuoteFormula` wraps every column
+ * name in "…", so after stripping quoted spans the only bare identifiers that can
+ * remain are function names — each must be in `ALLOWED_FUNCS`. Everything else
+ * (subqueries, statement separators `;`, file/network table functions, unknown
+ * identifiers referencing missing counters) is rejected. The leftover punctuation
+ * must be arithmetic/grouping only. This is what stops SQL injection through the
+ * `SQL Formula` column of a user-supplied Formula CSV.
+ */
+function isSafeQuotedFormula(quoted: string): boolean {
+  if (quoted.includes(';')) return false
+  const stripped = quoted.replace(/"[^"]*"/g, ' ')
+  const idents = stripped.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []
+  for (const id of idents) if (!ALLOWED_FUNCS.has(id.toUpperCase())) return false
+  // Remaining characters (after removing identifiers) must be numbers, decimal
+  // points, arithmetic operators, grouping parens/commas or whitespace only.
+  const rest = stripped.replace(/[A-Za-z_][A-Za-z0-9_]*/g, ' ')
+  return /^[\s0-9.+\-*/(),]*$/.test(rest)
 }
 
 /* ------------------------------------------------------------------ */
@@ -936,6 +977,21 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     for (const r of rows) clusterCellCounts[String(r.cl)] = Number(r.n)
   }
 
+  // entity_cell → every cluster it belongs to (for the cell-scope cluster
+  // filter in the sidebar). Uses the full per-cell cluster sets, so a cell in
+  // multiple clusters is offered under each of them.
+  const entCl = new Map<string, Set<string>>()
+  for (const row of cellRowsMap.values()) {
+    const ent = String(row.entity_cell)
+    let set = entCl.get(ent)
+    if (!set) entCl.set(ent, (set = new Set()))
+    const cls = cellClusterSet.get(`${row.enodeb_id}|${row.cell_id}`)
+    if (cls) for (const cl of cls) set.add(cl)
+    else if (row.cluster) set.add(String(row.cluster))
+  }
+  const cellClusterIndex: Record<string, string[]> = {}
+  for (const [ent, set] of entCl) cellClusterIndex[ent] = Array.from(set).sort()
+
   return {
     cellMeta,
     enodebMeta,
@@ -944,6 +1000,7 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     enodebs: Array.from(enodebs).sort(),
     cells: Array.from(cells).sort(),
     clusterCellCounts,
+    cellClusterIndex,
     rowCount: cellRowsMap.size + enodebRowsMap.size,
     minTs: Number.isFinite(globalMin) ? globalMin : null,
     maxTs: Number.isFinite(globalMax) ? globalMax : null,
@@ -1018,7 +1075,44 @@ interface KpiFormula {
   sql_formula: string
 }
 function kpiSelectExprs(kpis: KpiFormula[]): string {
-  return kpis.map((k, i) => `(${autoQuoteFormula(k.sql_formula, state.counterColumns)}) AS k${i}`).join(', ')
+  return kpis
+    .map((k, i) => {
+      const q = autoQuoteFormula(k.sql_formula, state.counterColumns)
+      // A rejected formula becomes NULL (empty KPI) instead of injected SQL. The
+      // `k${i}` index is preserved so callers reading row[`k${i}`] stay aligned.
+      return isSafeQuotedFormula(q) ? `(${q}) AS k${i}` : `NULL AS k${i}`
+    })
+    .join(', ')
+}
+
+/** Display names of KPIs whose formula was rejected by the allowlist (for logs). */
+function blockedKpiNames(kpis: KpiFormula[]): string[] {
+  const out: string[] = []
+  for (const k of kpis) {
+    if (!isSafeQuotedFormula(autoQuoteFormula(k.sql_formula, state.counterColumns))) {
+      out.push(k.display_name || k.kpi_id)
+    }
+  }
+  return out
+}
+
+/* ------------------------------------------------------------------ */
+/* IPC input validation (types are not enforced across the IPC bridge) */
+/* ------------------------------------------------------------------ */
+
+/** Coerce an IPC value to a finite number, or throw — never let it reach raw SQL. */
+function finiteNum(v: unknown, label: string): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  if (!Number.isFinite(n)) throw new Error(`Invalid numeric value for ${label}`)
+  return n
+}
+/** Validate a {startTs,endTs} window from IPC (both interpolated into SQL). */
+function safeWin(win: { startTs: number; endTs: number } | undefined, label: string): { startTs: number; endTs: number } {
+  return { startTs: finiteNum(win?.startTs, `${label}.startTs`), endTs: finiteNum(win?.endTs, `${label}.endTs`) }
+}
+const SCOPE_VALUES = new Set<ScopeFilter>(['all', 'cluster', 'enodeb', 'cell'])
+function safeScope(s: unknown): ScopeFilter {
+  return SCOPE_VALUES.has(s as ScopeFilter) ? (s as ScopeFilter) : 'all'
 }
 
 /** Aggregate every KPI by scope entity for one window → Map<kpiId, Map<entity,val>>. */
@@ -1185,6 +1279,12 @@ async function handleQuery(event: IpcMainInvokeEvent, req: {
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
+  // Validate IPC inputs before any reach SQL string interpolation.
+  req.scopeFilter = safeScope(req.scopeFilter)
+  req.before = safeWin(req.before, 'before')
+  req.after = safeWin(req.after, 'after')
+  const blocked = blockedKpiNames(req.kpis ?? [])
+  if (blocked.length) log(logs, 'warning', `Blocked ${blocked.length} KPI formula(s) with disallowed SQL — treated as empty: ${blocked.join(', ')}`)
   const timings: Record<string, number> = {}
   const t0 = performance.now()
   let mark = t0
@@ -1271,6 +1371,9 @@ async function handleChartOverlay(_event: IpcMainInvokeEvent, req: {
   after: { startTs: number; endTs: number }
 }) {
   const c = getConn()
+  req.scopeFilter = safeScope(req.scopeFilter)
+  req.before = safeWin(req.before, 'before')
+  req.after = safeWin(req.after, 'after')
   const { overlaySeries } = await buildOverlaySeries(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.before, req.after)
   return { overlaySeries }
 }
@@ -1301,6 +1404,8 @@ async function handleChartTimeline(_event: IpcMainInvokeEvent, req: {
   busyHourKpi?: KpiFormula | null
 }) {
   const c = getConn()
+  req.scopeFilter = safeScope(req.scopeFilter)
+  req.range = safeWin(req.range, 'range')
   const timelineData: Record<string, TimelineData> = {}
   if (!req.kpis.length) return { timelineData }
 
@@ -1378,8 +1483,10 @@ async function handleChartDayCompare(_event: IpcMainInvokeEvent, req: {
   days: { startTs: number; endTs: number; label: string }[]
 }) {
   const c = getConn()
+  req.scopeFilter = safeScope(req.scopeFilter)
   const dayCompareData: Record<string, DayCompareData> = {}
   if (!req.kpis.length || !req.days.length) return { dayCompareData }
+  req.days = req.days.map((d) => ({ ...d, startTs: finiteNum(d.startTs, 'day.startTs'), endTs: finiteNum(d.endTs, 'day.endTs') }))
 
   const hours = Array.from({ length: 24 }, (_, i) => i)
   for (const k of req.kpis) {
@@ -1441,8 +1548,12 @@ function writeChunk(ws: fs.WriteStream, str: string): Promise<void> {
  * ~200 columns across IPC.
  *
  * Columns: Date (M/D/YYYY), Hour (0–23), CellName, eNodeB_ID, CI, then
- * Cluster_1..Cluster_N (all clusters the cell/eNodeB belongs to), then every
- * counter column present in the table.
+ * Cluster_1..Cluster_N (all clusters the cell/eNodeB belongs to), then — when a
+ * Formula KPI file is loaded — one column per KPI formula (evaluated per row:
+ * each row is its own single-row group via GROUP BY ALL, so SUM(x)/SUM(y) etc.
+ * degenerate to the row's own values), then every counter column in the table.
+ * KPI formulas pass the same autoQuoteFormula + isSafeQuotedFormula allowlist
+ * as kpi:query; a rejected formula exports as an empty column.
  *
  * When `busyHour` is set (Daily → Busy Hour mode), only each day's network busy
  * hour is exported (one epoch-hour/day where `busyHourKpi` peaks across the whole
@@ -1458,20 +1569,60 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   // (Busy hour) optional; absent ⇒ every hour in the day range is exported.
   busyHour?: boolean
   busyHourKpi?: KpiFormula | null
+  // (Formula file) optional; when present, one KPI column per formula is
+  // emitted ahead of the counter columns.
+  kpis?: KpiFormula[]
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
+  // startTs/endTs are interpolated straight into the WHERE clause — coerce them.
+  req.startTs = finiteNum(req.startTs, 'startTs')
+  req.endTs = finiteNum(req.endTs, 'endTs')
   const useCell = req.source === 'enodeb' ? false : state.hasCell
 
   const counters = useCell ? state.cellTableCounters : state.enodebTableCounters
   const nCl = state.maxClusterCols || 1
   const clusterMap = useCell ? state.cellClusterMap : state.enodebClusterMap
 
+  // KPI columns (Formula file loaded): validated exactly like kpi:query — a
+  // formula that fails the allowlist becomes NULL (empty column), never raw SQL.
+  // A formula referencing a counter absent from the *target table* (e.g. a
+  // cell-level counter while exporting the eNodeB table) also becomes NULL, so
+  // one bad formula cannot fail the whole export with a binder error.
+  // CAST to DOUBLE keeps every KPI value plain-numeric AND avoids a duckdb
+  // node-binding crash (0xC0000409) on BIGINT aggregates (COUNT) combined with
+  // GROUP BY ALL + ORDER BY (verified against this bundled duckdb build).
+  const kpis = req.kpis ?? []
+  const kpiAlias = (i: number) => `__kpi_${i}`
+  const counterSet = new Set(counters)
+  const blockedNames: string[] = []
+  const missingNames: string[] = []
+  const kpiExprs = kpis.map((k, i) => {
+    const q = autoQuoteFormula(k.sql_formula, state.counterColumns)
+    if (!isSafeQuotedFormula(q)) {
+      blockedNames.push(k.display_name || k.kpi_id)
+      return `NULL AS "${kpiAlias(i)}"`
+    }
+    const refs = q.match(/"[^"]*"/g) ?? []
+    if (refs.some((r) => !counterSet.has(r.slice(1, -1)))) {
+      missingNames.push(k.display_name || k.kpi_id)
+      return `NULL AS "${kpiAlias(i)}"`
+    }
+    return `CAST((${q}) AS DOUBLE) AS "${kpiAlias(i)}"`
+  })
+  if (blockedNames.length) {
+    log(logs, 'warning', `Blocked ${blockedNames.length} KPI formula(s) with disallowed SQL — exported empty: ${blockedNames.join(', ')}`)
+  }
+  if (missingNames.length) {
+    log(logs, 'warning', `${missingNames.length} KPI formula(s) reference counters not in the ${useCell ? 'cell' : 'eNodeB'} table — exported empty: ${missingNames.join(', ')}`)
+  }
+  const kpiHeaders = kpis.map((k) => k.display_name || k.kpi_id)
+
   const metaHeaders = useCell
     ? ['Date', 'Hour', 'CellName', 'eNodeB_ID', 'CI']
     : ['Date', 'Hour', 'eNodeB_ID', 'NE_Name']
   const clusterHeaders = Array.from({ length: nCl }, (_, i) => `Cluster_${i + 1}`)
-  const header = [...metaHeaders, ...clusterHeaders, ...counters]
+  const header = [...metaHeaders, ...clusterHeaders, ...kpiHeaders, ...counters]
 
   const baseCols = useCell ? ['ts', 'cell_name', 'enodeb_id', 'cell_id'] : ['ts', 'enodeb_id', 'ne_name']
   const table = useCell ? 'cell_counters' : 'enodeb_counters'
@@ -1492,7 +1643,12 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
     )
     tsClause += busyTs.length ? ` AND ts IN (${busyTs.join(',')})` : ' AND 1 = 0'
   }
-  const sql = `SELECT ${selectList} FROM ${table} WHERE ${tsClause} ORDER BY ts`
+  // With KPI columns the aggregate formulas need a group per output row; rows
+  // are unique per entity+hour (deduped at parse), so GROUP BY ALL yields
+  // single-row groups and the KPI aggregates evaluate per row.
+  const sql = kpiExprs.length
+    ? `SELECT ${selectList}, ${kpiExprs.join(', ')} FROM ${table} WHERE ${tsClause} GROUP BY ALL ORDER BY ts`
+    : `SELECT ${selectList} FROM ${table} WHERE ${tsClause} ORDER BY ts`
   const rows = await allP(c, sql)
 
   const total = rows.length
@@ -1517,11 +1673,15 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
       const meta = useCell
         ? [fmtDate(ts), d_hour(ts), row.cell_name, row.enodeb_id, row.cell_id]
         : [fmtDate(ts), d_hour(ts), row.enodeb_id, row.ne_name]
+      const kpiVals = kpis.map((_, j) => {
+        const v = cleanNumber(row[kpiAlias(j)])
+        return v == null ? '' : String(v)
+      })
       const counterVals = counters.map((col) => {
         const v = row[col]
         return v == null ? '' : String(v)
       })
-      buf += [...meta, ...clusterVals, ...counterVals].map(csvEsc).join(',') + '\n'
+      buf += [...meta, ...clusterVals, ...kpiVals, ...counterVals].map(csvEsc).join(',') + '\n'
       if ((i + 1) % CHUNK === 0) {
         await writeChunk(ws, buf)
         buf = ''

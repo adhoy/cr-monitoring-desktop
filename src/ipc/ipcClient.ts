@@ -30,6 +30,8 @@ export interface ParseResult {
   cells: string[]
   /** Unique cell count per cluster (cells present in the data). */
   clusterCellCounts: Record<string, number>
+  /** entity_cell → clusters it belongs to (for the cell-scope cluster filter). */
+  cellClusterIndex: Record<string, string[]>
   rowCount: number
   minTs: number | null
   maxTs: number | null
@@ -64,6 +66,8 @@ export interface ExportRawParams {
   /** Restrict to each day's network busy hour (one row/day at the peak hour). */
   busyHour?: boolean
   busyHourKpi?: KpiFormula | null
+  /** KPI formulas (Formula file loaded) → one column per KPI ahead of counters. */
+  kpis?: KpiFormula[]
 }
 
 export interface ExportRawResult {
