@@ -1,6 +1,6 @@
 {
   "name": "cr-monitoring-desktop",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "private": true,
   "description": "KPI Monitoring Desktop App — Electron + DuckDB",
   "author": "Adhy Permana <adhy.permana05@gmail.com>",

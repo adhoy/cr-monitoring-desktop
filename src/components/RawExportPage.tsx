@@ -55,6 +55,10 @@ export function RawExportPage() {
   const [busyHourOnly, setBusyHourOnly] = useState(busyMode);
   const useBusy = busyMode && busyHourOnly && !!busyRef;
 
+  // KPI columns are exported only when a Formula KPI file is loaded (auto-KPIs
+  // are just per-counter aggregates, so they would duplicate the counters).
+  const formulaKpis = s.files.formula ? s.formulas : [];
+
   // Default the day range to the parsed data extent.
   const defStart = s.dataMinTs != null ? tsToDay(s.dataMinTs) : "";
   const defEnd = s.dataMaxTs != null ? tsToDay(s.dataMaxTs) : "";
@@ -115,6 +119,7 @@ export function RawExportPage() {
           filePath: save.filePath,
           busyHour: useBusy,
           busyHourKpi: useBusy ? busyRef : null,
+          kpis: formulaKpis.length ? formulaKpis : undefined,
         },
         (p, written) => {
           setProgress(p);
@@ -281,7 +286,13 @@ export function RawExportPage() {
                   <span style={{ fontFamily: f.mono, color: c.text }}>
                     Datetime · Hour · {source === "cell" ? "CellName · eNodeB_ID · CI" : "eNodeB_ID · NE_Name"} · Cluster_1…5
                   </span>
-                  <br />+ <strong style={{ color: c.text }}>{counterCount}</strong> counter/KPI columns
+                  {formulaKpis.length > 0 && (
+                    <>
+                      <br />+ <strong style={{ color: c.text }}>{formulaKpis.length}</strong> KPI columns (from
+                      the Formula file, ahead of the counters)
+                    </>
+                  )}
+                  <br />+ <strong style={{ color: c.text }}>{counterCount}</strong> counter columns
                   {source === "cell" && s.enodebFiles.length > 0 && " (including inherited eNodeB counters)"}
                   {useBusy && (
                     <>
