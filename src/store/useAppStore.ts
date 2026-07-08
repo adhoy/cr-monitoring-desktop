@@ -14,6 +14,7 @@ import type {
 } from "@/types";
 import type { Theme } from "@/design/tokens";
 import { parseCellList, parseKpiFormulas, autoKpiFormulas, aggSql } from "@/utils/configFiles";
+import { validateKpiFormulas } from "@/utils/formulaValidation";
 import { kpiMissingMap } from "@/utils/kpiCoverage";
 import { dtWindow, dtLocalToTs, tsToDtLocal, dayStartOf, dayEndOf, dayLabel } from "@/utils/timeRange";
 import { generateDemoCsv, DEMO_FORMULAS } from "@/utils/demoData";
@@ -296,6 +297,10 @@ export const useAppStore = create<Store>((set, get) => ({
       if (type === "formula") {
         const { rows, errors } = parseKpiFormulas(text);
         errors.forEach((e) => get().log("warning", `${name}: ${e}`));
+        // Early heads-up in the log; Generate re-checks and blocks on these.
+        for (const issue of validateKpiFormulas(rows)) {
+          get().log("warning", `${name}: KPI "${issue.name}" — ${issue.issues.join("; ")}`);
+        }
         const used = rows.length ? rows : get().formulas;
         set({ formulas: used, selKPIs: used.map((k) => k.kpi_id) });
         set((s) => ({ files: { ...s.files, formula: { name, rowCount: used.length } } }));
@@ -445,6 +450,25 @@ export const useAppStore = create<Store>((set, get) => ({
     if (!s.cellFiles.length && !s.enodebFiles.length) {
       s.log("error", "Upload at least one counter file (Cell or eNodeB).");
       return;
+    }
+
+    // Pre-flight: verify the KPI Formula file's format BEFORE any raw counter
+    // CSV is read into DuckDB, so a malformed formula fails fast with a pointed
+    // message instead of an opaque engine error after a long parse. Auto KPIs
+    // (no Formula file) are machine-generated and skip this.
+    if (s.files.formula) {
+      const issues = validateKpiFormulas(s.formulas);
+      if (issues.length) {
+        issues.forEach((i) => s.log("error", `KPI Formula "${i.name}": ${i.issues.join("; ")}`));
+        set({
+          error: {
+            message: `KPI Formula file has ${issues.length} invalid formula(s) — fix the file and re-upload.`,
+            detail: issues.map((i) => `• ${i.name}: ${i.issues.join("; ")}`).join("\n"),
+          },
+          appState: "error",
+        });
+        return;
+      }
     }
 
     set({ appState: "parsing", error: null, generating: true, parseProgress: {} });

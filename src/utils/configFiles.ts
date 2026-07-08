@@ -125,7 +125,12 @@ export function parseKpiFormulas(text: string): { rows: KpiFormula[]; errors: st
     const lower = lowerKeyIndex(raw);
     const name = get(raw, lower, ["kpi name", "kpi_name", "kpi", "name", "display_name"]);
     const formula = get(raw, lower, ["sql formula", "sql_formula", "formula", "sql"]);
-    if (!name || !formula) continue;
+    if (!name || !formula) {
+      // A half-filled row is a format problem worth surfacing, not silence.
+      if (name) errors.push(`KPI "${name}" has an empty SQL Formula — row skipped.`);
+      else if (formula) errors.push(`A row has an SQL Formula but no KPI Name — row skipped.`);
+      continue;
+    }
     const dirRaw = get(raw, lower, ["direction", "dir", "higher_is_better"]).toUpperCase();
     const direction: KpiFormula["direction"] =
       dirRaw === "DOWN" || dirRaw === "FALSE" ? "DOWN" : "UP";
