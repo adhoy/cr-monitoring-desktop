@@ -17,3 +17,6 @@ release
 
 # IDE / OS
 Thumbs.db
+
+# Local test data (real network counter CSVs — large & sensitive)
+docs/raw/
