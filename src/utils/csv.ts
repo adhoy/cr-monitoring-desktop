@@ -57,18 +57,31 @@ export interface ParsedCsv {
 }
 
 /**
- * Parse a single CSV line into fields, honouring double-quoted values with
- * embedded commas and escaped quotes (`""`).
+ * Parse full CSV text into records (arrays of fields), honouring double-quoted
+ * values with embedded commas, escaped quotes (`""`) AND embedded newlines —
+ * a quoted field may span multiple physical lines (RFC 4180), e.g. a long
+ * `SQL Formula` written across lines in a spreadsheet editor.
  */
-function parseCsvLine(line: string): string[] {
-  const out: string[] = [];
+function parseCsvRecords(text: string): string[][] {
+  const records: string[][] = [];
+  let fields: string[] = [];
   let cur = "";
   let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+  const endField = () => {
+    fields.push(cur);
+    cur = "";
+  };
+  const endRecord = () => {
+    endField();
+    // Drop blank lines (a record that is a single empty field).
+    if (fields.length > 1 || fields[0].trim() !== "") records.push(fields);
+    fields = [];
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
     if (inQuotes) {
       if (ch === '"') {
-        if (line[i + 1] === '"') {
+        if (text[i + 1] === '"') {
           cur += '"';
           i++;
         } else {
@@ -80,28 +93,32 @@ function parseCsvLine(line: string): string[] {
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === ",") {
-      out.push(cur);
-      cur = "";
+      endField();
+    } else if (ch === "\n") {
+      endRecord();
+    } else if (ch === "\r") {
+      if (text[i + 1] === "\n") i++;
+      endRecord();
     } else {
       cur += ch;
     }
   }
-  out.push(cur);
-  return out;
+  if (cur !== "" || fields.length) endRecord();
+  return records;
 }
 
 /** Parse CSV text into objects, stripping export preambles first. */
 export function parseCsvText(text: string): ParsedCsv {
   const clean = stripPreamble(text);
-  const lines = clean.split(/\r?\n/).filter((l) => l.trim() !== "");
-  if (!lines.length) return { rows: [], columns: [], errors: [] };
+  const records = parseCsvRecords(clean);
+  if (!records.length) return { rows: [], columns: [], errors: [] };
 
-  const columns = parseCsvLine(lines[0]).map((h) => h.trim()).filter(Boolean);
+  const columns = records[0].map((h) => h.trim()).filter(Boolean);
   const rows: Record<string, unknown>[] = [];
   const errors: string[] = [];
 
-  for (let i = 1; i < lines.length; i++) {
-    const fields = parseCsvLine(lines[i]);
+  for (let i = 1; i < records.length; i++) {
+    const fields = records[i];
     const row: Record<string, unknown> = {};
     for (let c = 0; c < columns.length; c++) {
       row[columns[c]] = fields[c] ?? "";

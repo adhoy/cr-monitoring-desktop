@@ -357,7 +357,16 @@ function isSafeQuotedFormula(quoted: string): boolean {
   // Remaining characters (after removing identifiers) must be numbers, decimal
   // points, arithmetic operators, grouping parens/commas or whitespace only.
   const rest = stripped.replace(/[A-Za-z_][A-Za-z0-9_]*/g, ' ')
-  return /^[\s0-9.+\-*/(),]*$/.test(rest)
+  if (!/^[\s0-9.+\-*/(),]*$/.test(rest)) return false
+  // Parentheses must balance — a malformed formula (e.g. one truncated by a CSV
+  // editor) would otherwise inject a Parser Error that fails the whole query
+  // instead of degrading to a NULL column.
+  let depth = 0
+  for (const ch of stripped) {
+    if (ch === '(') depth++
+    else if (ch === ')' && --depth < 0) return false
+  }
+  return depth === 0
 }
 
 /* ------------------------------------------------------------------ */
