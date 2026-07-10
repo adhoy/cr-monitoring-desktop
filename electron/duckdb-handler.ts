@@ -786,6 +786,10 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
   cellList: CellListRow[]
 }) {
   const logs: LogEntry[] = []
+  // Every counter file must be a path the user authorised via a native dialog
+  // (or the demo temp file); a compromised renderer cannot make DuckDB read an
+  // arbitrary local CSV it never picked.
+  for (const p of [...(req.cellFilePaths ?? []), ...(req.enodebFilePaths ?? [])]) assertAuthorizedPath(p)
   const c = resetDb()
   const idx = buildCellListIndex(req.cellList ?? [])
   // When a Cell List is loaded it is the sole source of truth for cluster

@@ -1,6 +1,6 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.8.1
-**Last Updated**: 2026-07-08
+**Version**: 1.8.2
+**Last Updated**: 2026-07-10
 **Parent Project**: `cr-monitoring-web` (browser version)
 
 ---
@@ -367,6 +367,7 @@ Aturan:
 | `resolveCell(row, lower, neName)` | Resolve Cell dari compound string atau kolom terpisah (fallback) |
 | `autoQuoteFormula(formula, cols)` | Convert formula AlaSQL → DuckDB, auto-quote nama kolom spesial |
 | `isSafeQuotedFormula(quoted)` | (v1.7.3) Validasi formula ter-quote: hanya `ALLOWED_FUNCS` + aritmetika; gagal → KPI jadi `NULL` (§29) |
+| `quoteIdent(name)` | (v1.8.2) Quote identifier SQL (nama kolom/tabel) dengan menggandakan `"` di dalamnya — cegah injeksi via nama kolom header CSV; dipakai di `createTable` + `selectList` export (§31) |
 | `finiteNum` / `safeWin` / `safeScope` | (v1.7.3) Validasi input IPC (timestamp/scope) sebelum interpolasi SQL (§29) |
 | `buildCellListIndex(cellList)` | Build 4 Map lookup (byCompound, byCellId, byEnodebId, byNeName) |
 | `createTable(c, table, columns)` | DDL: DROP IF EXISTS + CREATE TABLE dengan kolom dinamis |
@@ -595,6 +596,7 @@ Sebelum build, siapkan:
 | 1.7.1 | 2026-06-28 | **Jumlah cell unik per cluster (Scope list):** daftar **Clusters** di Scope kini menampilkan badge jumlah **cell unik** tiap cluster (cell yang benar-benar ada di data). `handleParse` mengembalikan `clusterCellCounts` (query `COUNT(DISTINCT entity_cell)` per cluster — via JOIN `cell_clusters` saat multi-cluster, agar cell di >1 cluster dihitung di tiap cluster). Store: state `clusterCellCounts`. `MultiSelect` menerima prop opsional `counts` (badge per opsi). |
 | 1.7.0 | 2026-06-28 | **Granularity Hourly/Daily + Busy Hour (§28):** toggle sidebar **Hourly↔Daily**; saat Daily ada sub-mode **Normal**/**Busy Hour** + dropdown **KPI acuan**. Date picker B/A jadi level-hari saat Daily. **Busy hour = network busy hour global per hari** (satu jam/hari memaksimalkan KPI acuan, MAX, agregat scope-wide) → semua agregasi (tabel B/A + chart) dibatasi ke jam itu. Tabel tetap Before/After per entitas; chart Timeline x-axis jadi per-hari (1 titik/hari). Engine: `busyHoursForWindow`, `aggregateGlobalWindow`, `tsFilter` di `aggregateEntity`/`aggregateHour`/`whereClause`, `handleQuery`/`handleChartTimeline` diperluas (payload `granularity`/`dailyMode`/`busyHourKpi`). Store: `granularity`/`dailyMode`/`busyHourKpiId` + `setGranularity`/`setDailyMode`/`setBusyHourKpi` (toggle saat results → auto re-Calculate). |
 | 1.6.0 | 2026-06-28 | **Mode Raw-only / Auto-KPI (§26):** Formula file kini **opsional**. Tanpanya, `autoKpiFormulas` mensintesis **satu KPI per kolom counter** (operator default `AVG`, dapat diganti per-KPI ke `SUM`/`MAX`/`MIN` via dropdown sidebar → `setKpiAgg`/`aggSql`); 15 KPI pertama auto-terpilih. Drop Formula file saat data sudah ter-parse → rebuild auto-KPI in-place (operator user dipertahankan via `prevAggOf`). Tipe `AggOp` + field `auto`/`counter`/`agg` di `KpiFormula`. **Dokumentasi Export Raw (§27):** fitur `RawExportPage`/`handleExportRaw` (sudah ada sejak era v1.2.0/§21, lihat kolom `Outside Cluster 1..N`) kini terdokumentasi lengkap — channel `kpi:exportRaw`/`kpi:exportProgress`/`kpi:openSaveDialog`/`kpi:writeTextFile` (§3), `state` fields `cellTableCounters`/`enodebTableCounters`/`cellClusterMap`/`enodebClusterMap`/`maxClusterCols` (§9). **Versi UI dinamis:** `package.json` di-bump `1.5.0`→`1.6.0`; modal Design System tak lagi hardcode `v1.0` — membaca versi via channel baru `app:getVersion` (`app.getVersion()`). |
+| 1.8.2 | 2026-07-10 | **Hardening keamanan lanjutan (§31):** tiga celah di luar allowlist formula v1.7.3 (§29). (1) **Injeksi SQL via nama kolom header CSV** — nama counter dari header CSV dulu masuk mentah ke DDL/SELECT DuckDB dibungkus `"…"` **tanpa escape**, sehingga header jahat (mis. `x" DOUBLE); COPY (SELECT …) TO 'file'; --`) bisa keluar dari kutip identifier & mengeksekusi SQL arbitrer di main process (Node). `quoteIdent()` (menggandakan `"` di dalam) dipakai di `createTable` + `selectList` export; diverifikasi terhadap **engine DuckDB asli** (payload jadi satu nama kolom literal, `COPY` tak jalan). Nilai data sudah aman (`insertRows` parameterized). (2) **IPC baca/tulis file tanpa batas** — `kpi:readTextFile`/`kpi:writeTextFile`/`handleExportRaw`/`kpi:parse` dulu menerima path **apa pun** dari renderer; `electron/pathGuard.ts` baru (`authorizePath`/`assertAuthorizedPath`) hanya mengizinkan path yang dipilih user via native dialog (temp demo diotorisasi di `writeTempFile`), sehingga renderer terkompromi tak bisa baca `id_rsa` / taruh `.bat` di Startup. (3) **Formula-injection CSV export** — sel diawali `= + - @`/tab/CR diberi prefiks `'` di ketiga escaper CSV (`csvEsc` di `handleExportRaw` + `KPIChart`, `esc` di `App`), sedangkan angka asli (mis. counter negatif) dibiarkan utuh. Nama counter sah (spasi/titik/unit/hyphen) & alur normal tak terpengaruh; typecheck electron + renderer bersih. |
 | 1.8.1 | 2026-07-08 | **Fix parser config CSV — quoted field multi-baris:** `parseCsvText` (`src/utils/csv.ts`) dulu memecah teks per baris SEBELUM parsing, sehingga field ber-quote yang mengandung newline (mis. `SQL Formula` panjang yang ditulis multi-baris di spreadsheet — kasus "PDCCH DTX Rate") terpotong → kurung tak seimbang → `Parser Error: syntax error at or near "AS"` menggagalkan seluruh `kpi:query`. Kini `parseCsvRecords` men-scan seluruh teks (RFC 4180): newline di dalam quote menjadi bagian field. **Defense-in-depth:** `isSafeQuotedFormula` menambah cek keseimbangan kurung — formula malformed terdegradasi ke `NULL AS kN` (KPI kosong) alih-alih memecahkan query. **Verifikasi Formula saat Generate:** `src/utils/formulaValidation.ts` (`validateFormulaFormat`/`validateKpiFormulas`) memvalidasi format tiap formula — mirror aturan engine (`ALLOWED_FUNCS` §29, keseimbangan kurung `()`/`[]`/`"`, tolak `;`/keyword SQL/karakter ilegal; identifier polos dianggap referensi counter karena kolom belum diketahui pra-parse). Dipanggil di `parseFiles()` **sebelum** `ipc.parse` (file raw belum disentuh DuckDB): ada formula invalid → `appState="error"` + daftar KPI & alasannya, Generate dibatalkan. Warning dini juga di-log saat file Formula dimuat (`loadConfigFile`); `parseKpiFormulas` kini melaporkan baris setengah-isi (nama tanpa formula / sebaliknya) via `errors`. Unit test baru `src/utils/csv.test.ts` + `src/utils/formulaValidation.test.ts`. |
 | 1.8.0 | 2026-07-06 | **Filter cluster di Scope Cell (§30):** saat scope = `cell`, sidebar menampilkan **"Filter by Cluster"** (multi-select + badge jumlah cell) yang menyaring daftar Cells ke cluster terpilih (kosong = semua). `handleParse` mengembalikan `cellClusterIndex` (`entity_cell → cluster[]`); store: state `cellClusterIndex`. **Kolom KPI di Export Raw (§27):** bila file **Formula KPI** dimuat, export raw (hourly & busy-hour) menambah **satu kolom per KPI formula** — ditempatkan **sebelum** kolom counter. Dihitung per-baris via `GROUP BY ALL` (tiap baris unik per entity+jam ⇒ grup 1 baris), lolos allowlist keamanan yang sama dengan `kpi:query` (formula ditolak / merujuk counter yang absen di tabel sumber → kolom kosong, bukan error), `CAST(... AS DOUBLE)` (hindari crash binding native pada `COUNT` + `GROUP BY ALL` + `ORDER BY`). `ExportRawParams` + `kpi:exportRaw` payload dapat field `kpis?`. |
 | 1.7.3 | 2026-07-02 | **Keamanan (§29):** hardening SQL injection via kolom `SQL Formula` di Formula CSV — allowlist `isSafeQuotedFormula` (hanya `ALLOWED_FUNCS` + aritmetika; formula ditolak → `NULL`), `resetDb()` mematikan autoinstall/autoload extension DuckDB (blok vektor jaringan httpfs), validasi input IPC (`finiteNum`/`safeWin`/`safeScope` sebelum interpolasi SQL), hardening Electron (`setWindowOpenHandler` deny + `will-navigate` lock origin, CSP produksi, `path.basename` di `writeTempFile`). |
@@ -1027,3 +1029,60 @@ di atas daftar Cells:
   di `Sidebar` (seperti `yFit`/ukuran panel §22), tidak dipersist.
 - Filter ini murni **penyaring picker** — payload `kpi:query` tetap `scopeSel` (daftar cell
   terpilih); engine tidak berubah.
+
+---
+
+## 31. Security Hardening Lanjutan — Identifier, IPC File Path, CSV Export (v1.8.2)
+
+**File:** `electron/duckdb-handler.ts` (`quoteIdent`, `csvEsc`, guard `handleParse`/`handleExportRaw`),
+`electron/pathGuard.ts` (**baru**), `electron/main.ts` (otorisasi path dialog + guard read/write),
+`src/components/KPIChart.tsx` (`csvEsc`), `src/App.tsx` (`esc`).
+
+Melengkapi §29 (allowlist formula v1.7.3). Threat model tetap sama: **isi CSV yang dipilih user
+adalah input tak tepercaya** (file bisa diterima dari kolega / diunduh). §29 mengunci kolom
+`SQL Formula`; §31 menutup **tiga vektor bersaudara** yang tersisa.
+
+### 1. Injeksi SQL via nama kolom header CSV (utama)
+
+Nama counter diambil dari **header CSV** (`readCsv` → `Object.keys`) dan dulu disisipkan mentah ke
+DDL/SELECT DuckDB dibungkus `"…"` **tanpa escape**. Karena `conn.exec` mengeksekusi banyak statement
+dipisah `;` (dipakai sendiri di `resetDb`), sebuah header seperti
+`x" DOUBLE); COPY (SELECT …) TO 'C:/…/Startup/pwn.bat'; --` bisa keluar dari kutip identifier dan
+menjalankan SQL arbitrer di **main process (Node)** — mis. `COPY … TO` menulis file lokal (persistence),
+`read_text`/`ATTACH` membaca file lokal. Mematikan httpfs (§29) **tidak** memblok fungsi file lokal inti ini.
+
+- **Fix:** `quoteIdent(name)` menggandakan setiap `"` di dalam nama (`"` → `""`), dipakai di
+  `createTable` (DDL) dan `selectList` **Export Raw**. Payload jadi **satu nama kolom literal** —
+  tak ada jeda statement.
+- **Verifikasi:** integration test terhadap **engine DuckDB asli** membuktikan builder lama menulis
+  file `COPY` (kerentanan tereproduksi) sementara builder baru memblokirnya; nama counter sah
+  (spasi/titik/unit `(ms)`/hyphen `L.E-RAB`) round-trip **byte-identik** + agregat tetap jalan.
+- Nilai **data** tak pernah jadi masalah — `insertRows` memakai parameter `?` (bukan interpolasi).
+
+### 2. IPC baca/tulis file path tanpa batas
+
+`kpi:readTextFile`, `kpi:writeTextFile`, `handleExportRaw`, dan `kpi:parse` dulu menerima **path apa
+pun** dari renderer. Sendirian butuh XSS renderer untuk dieksploitasi (tak ada `dangerouslySetInnerHTML`),
+tapi menghapus lapisan pertahanan: satu celah renderer → filesystem penuh.
+
+- **Fix:** `electron/pathGuard.ts` — `authorizePath(p)` dipanggil pada **setiap hasil dialog**
+  (`kpi:openFileDialog`/`kpi:openSaveDialog`) dan pada temp file demo (`writeTempFile`); path
+  di-canonicalize via `path.resolve` (Set). `assertAuthorizedPath(p)` menggerbangi keempat sink di
+  atas → renderer terkompromi tak bisa membaca `id_rsa` atau menulis `.bat` ke folder Startup.
+- Alur sah tak berubah: config CSV & counter file selalu lewat `openFileDialog`; export lewat
+  `openSaveDialog`; demo lewat `writeTempFile` (diotorisasi). Diverifikasi dengan menjalankan modul
+  `pathGuard` terkompilasi (path tak-dipilih ditolak; path dipilih diizinkan, termasuk normalisasi
+  `..`/backslash).
+
+### 3. Spreadsheet formula-injection pada CSV export
+
+Nama cell/eNodeB/cluster berasal dari isi CSV. Sel export yang diawali `= + - @` (atau tab/CR) bisa
+dieksekusi Excel/Sheets saat file dibuka.
+
+- **Fix:** ketiga fungsi escape CSV (`csvEsc` di `handleExportRaw` main + `KPIChart`, `esc` di `App`)
+  memberi prefiks `'` untuk sel semacam itu **kecuali** ia angka finite (mis. counter negatif `-5`
+  dibiarkan utuh) via `Number.isFinite(Number(s))`.
+
+> **Sisa risiko (belum ditutup):** tak ada lagi yang menonjol dari trio ini. Guard `kpi:parse` (poin 2)
+> juga menutup potensi info-disclosure via path CSV sembarang yang sebelumnya ditandai. Jangan
+> memperlebar `ALLOWED_FUNCS` (§29) atau melewati `quoteIdent`/`assertAuthorizedPath` di jalur baru.

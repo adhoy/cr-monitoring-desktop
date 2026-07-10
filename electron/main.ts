@@ -80,6 +80,9 @@ ipcMain.handle('kpi:writeTempFile', async (_event, name: string, content: string
   if (!safeName || safeName === '.' || safeName === '..') throw new Error('Invalid temp file name')
   const filePath = path.join(dir, safeName)
   await fs.promises.writeFile(filePath, content, 'utf-8')
+  // The demo pipeline feeds this temp path straight back into kpi:parse, so
+  // authorise it like a dialog-picked file.
+  authorizePath(filePath)
   return filePath
 })
 
