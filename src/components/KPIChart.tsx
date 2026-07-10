@@ -51,7 +51,10 @@ const unitSuffix = (u: string) => (u === "%" ? "%" : u === "Mbps" ? " Mbps" : ""
 
 /** Quote a CSV field when it contains a delimiter, quote, or newline. */
 const csvEsc = (v: unknown) => {
-  const s = v == null ? "" : String(v);
+  let s = v == null ? "" : String(v);
+  // Guard against spreadsheet formula injection (leading = + - @ / tab / CR),
+  // without corrupting genuine numbers like a negative value.
+  if (/^[=+\-@\t\r]/.test(s) && !Number.isFinite(Number(s))) s = "'" + s;
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 

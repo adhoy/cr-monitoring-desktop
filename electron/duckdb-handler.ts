@@ -3,6 +3,7 @@ import fs from 'fs'
 // duckdb is a CommonJS native addon; its bundled types are loose, so the
 // connection/rows are handled as `any` here. All SQL is built in this file.
 import Database from 'duckdb'
+import { assertAuthorizedPath } from './pathGuard'
 
 /* ------------------------------------------------------------------ */
 /* DuckDB connection + promise wrappers                                */
@@ -300,6 +301,18 @@ function sqlStr(v: string): string {
 }
 
 /**
+ * Quote a SQL identifier (column / table name), doubling any embedded `"` so a
+ * crafted CSV header can never break out of the quotes and inject SQL. Column
+ * names flow here straight from an untrusted counter CSV header, so this is the
+ * identifier-side counterpart to the `isSafeQuotedFormula` allowlist that guards
+ * the `SQL Formula` column (§29). Without the doubling, a header such as
+ * `x" DOUBLE); COPY (SELECT …) TO 'file'; --` would escape `CREATE TABLE (… )`.
+ */
+function quoteIdent(name: string): string {
+  return `"${String(name).replace(/"/g, '""')}"`
+}
+
+/**
  * Convert a user formula to DuckDB-safe SQL: AlaSQL `[col]` → `"col"`, then quote
  * every recognised counter column (longest first) so exact case and special
  * characters (spaces, dots, parens) survive. Columns already double-quoted are
@@ -411,7 +424,7 @@ interface ColumnDef {
 
 async function createTable(c: any, table: string, columns: ColumnDef[]) {
   await execP(c, `DROP TABLE IF EXISTS ${table}`)
-  const cols = columns.map((col) => `"${col.name}" ${col.type}`).join(', ')
+  const cols = columns.map((col) => `${quoteIdent(col.name)} ${col.type}`).join(', ')
   await execP(c, `CREATE TABLE ${table} (${cols})`)
 }
 
@@ -1527,7 +1540,12 @@ async function handleChartDayCompare(_event: IpcMainInvokeEvent, req: {
 
 /** Quote a CSV field if it contains a delimiter, quote, or newline. */
 function csvEsc(v: unknown): string {
-  const s = v == null ? '' : String(v)
+  let s = v == null ? '' : String(v)
+  // Neutralise spreadsheet formula injection: a leading = + - @ (or tab/CR) makes
+  // Excel/Sheets evaluate the cell, and cell/eNodeB/cluster names come straight
+  // from the CSV (attacker-influenced). Prefix a ' so it renders as text — but
+  // leave genuine numbers (e.g. a negative counter value) untouched.
+  if (/^[=+\-@\t\r]/.test(s) && !Number.isFinite(Number(s))) s = "'" + s
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
@@ -1584,6 +1602,9 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
+  // Write target must be a path the user chose in the save dialog — not an
+  // arbitrary path from a compromised renderer.
+  assertAuthorizedPath(req.filePath)
   // startTs/endTs are interpolated straight into the WHERE clause — coerce them.
   req.startTs = finiteNum(req.startTs, 'startTs')
   req.endTs = finiteNum(req.endTs, 'endTs')
@@ -1635,7 +1656,7 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
 
   const baseCols = useCell ? ['ts', 'cell_name', 'enodeb_id', 'cell_id'] : ['ts', 'enodeb_id', 'ne_name']
   const table = useCell ? 'cell_counters' : 'enodeb_counters'
-  const selectList = [...baseCols, ...counters].map((col) => `"${col}"`).join(', ')
+  const selectList = [...baseCols, ...counters].map(quoteIdent).join(', ')
 
   // Busy-hour export: restrict to each day's network busy hour (global per day,
   // MAX of the reference KPI over the matching table). An empty list means no

@@ -3,6 +3,7 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { registerDuckDBHandlers } from './duckdb-handler'
+import { authorizePath, assertAuthorizedPath } from './pathGuard'
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
 
@@ -44,20 +45,27 @@ function createWindow() {
 // hardcoding — single source of truth.
 ipcMain.handle('app:getVersion', () => app.getVersion())
 
-// IPC: native file picker.
+// IPC: native file picker. Chosen paths are authorised so they can later be read
+// back via kpi:readTextFile (config CSVs) or parsed by DuckDB.
 ipcMain.handle('kpi:openFileDialog', async (_event, options: Electron.OpenDialogOptions) => {
   const result = await dialog.showOpenDialog(options)
+  if (!result.canceled) result.filePaths.forEach(authorizePath)
   return result
 })
 
-// IPC: native "save as" picker (raw-data export target path).
+// IPC: native "save as" picker (raw-data export target path). The chosen path is
+// authorised so kpi:writeTextFile / kpi:exportRaw may write to it.
 ipcMain.handle('kpi:openSaveDialog', async (_event, options: Electron.SaveDialogOptions) => {
   const result = await dialog.showSaveDialog(options)
+  if (!result.canceled && result.filePath) authorizePath(result.filePath)
   return result
 })
 
 // IPC: read a small text file (Cell List / Formula KPI config CSVs) from disk.
+// Restricted to paths the user picked in a dialog, so this is not an arbitrary
+// file-read primitive for a compromised renderer.
 ipcMain.handle('kpi:readTextFile', async (_event, filePath: string) => {
+  assertAuthorizedPath(filePath)
   return fs.promises.readFile(filePath, 'utf-8')
 })
 
@@ -77,7 +85,10 @@ ipcMain.handle('kpi:writeTempFile', async (_event, name: string, content: string
 
 // IPC: write text content to a user-chosen path (per-chart CSV export). The
 // chart datasets are small enough to build in the renderer and write in one go.
+// Restricted to a dialog-authorised path so this is not an arbitrary file-write
+// primitive for a compromised renderer.
 ipcMain.handle('kpi:writeTextFile', async (_event, filePath: string, content: string) => {
+  assertAuthorizedPath(filePath)
   await fs.promises.writeFile(filePath, content, 'utf-8')
   return filePath
 })
