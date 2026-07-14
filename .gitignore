@@ -20,3 +20,6 @@ Thumbs.db
 
 # Local test data (real network counter CSVs — large & sensitive)
 docs/raw/
+
+# Local working screenshots (not documentation)
+docs/img/error_1.png
