@@ -195,7 +195,7 @@ export const useAppStore = create<Store>((set, get) => ({
   queryStage: "",
   error: null,
   viewMode: "table",
-  theme: "light",
+  theme: "dark",
   sidebarCollapsed: false,
   dsOpen: false,
   rawExportOpen: false,

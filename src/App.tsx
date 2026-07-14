@@ -28,8 +28,11 @@ export default function App() {
   const handleExport = () => {
     const lines = [["Scope", "KPI", "Unit", "Before", "After", "Delta", "DeltaPct", "Trend"].join(",")];
     const esc = (v: unknown) => {
-      const str = v == null ? "" : String(v);
-      return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+      let str = v == null ? "" : String(v);
+      // Guard against spreadsheet formula injection (leading = + - @ / tab / CR),
+      // without corrupting genuine numbers like a negative delta.
+      if (/^[=+\-@\t\r]/.test(str) && !Number.isFinite(Number(str))) str = "'" + str;
+      return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
     };
     for (const r of filteredTableRows) {
       lines.push(

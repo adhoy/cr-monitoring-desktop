@@ -1,6 +1,6 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.8.1
-**Last Updated**: 2026-07-08
+**Version**: 1.9.0
+**Last Updated**: 2026-07-14
 **Parent Project**: `cr-monitoring-web` (browser version)
 
 ---
@@ -358,19 +358,21 @@ Aturan:
 
 | Fungsi | Deskripsi |
 |--------|-----------|
-| `resetDb()` | Buat ulang koneksi DuckDB in-memory (dipanggil di awal setiap parse); (v1.7.3) `SET autoinstall_known_extensions=false; SET autoload_known_extensions=false` (§29) |
+| `resetDb()` | Buat ulang koneksi DuckDB in-memory (dipanggil di awal setiap parse); (v1.7.3) `SET autoinstall_known_extensions=false; SET autoload_known_extensions=false` (§29); (v1.9.0) `SET memory_limit` (~½ RAM) + `SET temp_directory` (spill ke disk, §32) |
 | `getConn()` | Ambil koneksi aktif (lazy-init jika null) |
 | `allP(c, sql, params)` | Promise wrapper untuk `conn.all()` (SELECT) |
 | `execP(c, sql)` | Promise wrapper untuk `conn.exec()` (DDL/DML) |
-| `readCsv(c, filePath)` | Baca CSV via DuckDB `read_csv_auto()` dengan `all_varchar=true` |
+| `importCsv(c, filePath)` | (v1.9.0) Impor CSV ke tabel DuckDB `raw_import` (`CTAS read_csv_auto` + `row_number() AS __rn`) — pengganti `readCsv` yang dulu mematerialisasi SELURUH file sebagai array JS (§32) |
+| `stageRows(c, table, cols, rows, seqRef)` | (v1.9.0) Insert baris enriched per-chunk ke staging table via temp-CSV + `read_csv(columns={…}, allow_quoted_nulls=false)` (~8× lebih cepat dari multi-VALUES parameterized); memberi `seq` global monoton untuk dedup last-wins (§32) |
 | `parseCompoundCell(value)` | Parse compound string Ericsson Cell → `{cell_name, cell_id, enodeb_id, ...}` |
 | `resolveCell(row, lower, neName)` | Resolve Cell dari compound string atau kolom terpisah (fallback) |
 | `autoQuoteFormula(formula, cols)` | Convert formula AlaSQL → DuckDB, auto-quote nama kolom spesial |
 | `isSafeQuotedFormula(quoted)` | (v1.7.3) Validasi formula ter-quote: hanya `ALLOWED_FUNCS` + aritmetika; gagal → KPI jadi `NULL` (§29) |
+| `quoteIdent(name)` | (v1.8.2) Quote identifier SQL (nama kolom/tabel) dengan menggandakan `"` di dalamnya — cegah injeksi via nama kolom header CSV; dipakai di `createTable` + `selectList` export (§31) |
 | `finiteNum` / `safeWin` / `safeScope` | (v1.7.3) Validasi input IPC (timestamp/scope) sebelum interpolasi SQL (§29) |
 | `buildCellListIndex(cellList)` | Build 4 Map lookup (byCompound, byCellId, byEnodebId, byNeName) |
 | `createTable(c, table, columns)` | DDL: DROP IF EXISTS + CREATE TABLE dengan kolom dinamis |
-| `insertRows(c, table, columns, rows)` | Bulk INSERT — (v1.1.0) chunk besar `~16000/C` param + dibungkus 1 `BEGIN/COMMIT` (dulu `~900/C` + auto-commit per statement) |
+| `insertRows(c, table, columns, rows)` | Bulk INSERT parameterized — (v1.9.0) kini hanya untuk tabel kecil (`cell_clusters`); data besar lewat `stageRows` |
 | `buildCtx(scope, cluster)` | Resolusi `FROM`, `tsCol`, `clusterCol`, `entityCol` per scope |
 | `whereClause(ctx, win, cluster, scope, scopeSel)` | Build WHERE dengan window + filter |
 | `aggregateEntity(c, ..., tsFilter?)` | Agregasi per-entity untuk satu window (Before/After); `tsFilter` membatasi ke jam busy-hour (§28) |
@@ -379,9 +381,10 @@ Aturan:
 | `busyHoursForWindow(c, ..., refKpi, win)` | (v1.7.0) Per hari lokal di `win`, argmax KPI acuan (global, MAX) → daftar `ts` peak/hari (§28) |
 | `buildOverlaySeries(c, ...)` | Combine Before + After per-jam → `OverlaySeriesMap` |
 | `buildClusterMap(c, scope)` | Entity → cluster mapping via DISTINCT query |
-| `enrichCellFile` / `enrichEnodebFile` | Read+enrich SATU CSV → `FileParse` (rows+counter+clusterContribs), tanpa side-effect global (cacheable) |
-| `getFileParse(c, kind, path, …)` | Ambil hasil parse file dari **cache** (path+mtime+size, gate by Cell List sig) atau enrich baru (§24) |
-| `handleParse(event, req)` | IPC handler `kpi:parse` — per-file cache → combine (merge rows + cluster + inheritance) → insert; (v1.8.0) return `cellClusterIndex` (`entity_cell → cluster[]`, filter cluster scope cell §30) |
+| `enrichCellFile` / `enrichEnodebFile` | (v1.9.0) Read+enrich SATU CSV **per-chunk** dari `raw_import` → langsung di-stage ke tabel `stg_cell_i`/`stg_enb_i`; JS heap hanya memegang 1 chunk (§32). Return `FileParse` (counterCols+clusterContribs+stats; `rows` hanya untuk file kecil yang di-cache) |
+| `getFileParse(c, kind, path, …)` | Ambil hasil parse file dari **cache** (path+mtime+size, gate by Cell List sig; v1.9.0: hanya file ≤ `CACHE_MAX_VALUES`) lalu re-stage, atau enrich+stage baru (§24, §32) |
+| `buildCellMergeSql` / `buildEnodebMergeSql` | (v1.9.0) Generate SQL merge final: dedup per file (last row wins), merge antar-file per counter (file terakhir yang PUNYA kolom menang, termasuk nilai NULL — `arg_max` struct + `FILTER`), pewarisan eNodeB→cell via LEFT JOIN per jam (§32) |
+| `handleParse(event, req)` | IPC handler `kpi:parse` — per-file cache → staging → **merge SQL** (bukan lagi combine di JS); (v1.8.0) return `cellClusterIndex` (`entity_cell → cluster[]`, filter cluster scope cell §30) |
 | `handleQuery(event, req)` | IPC handler `kpi:query` — Before/After agg + overlay + PERF_TIMING; (v1.7.0) busy-hour filter via `granularity`/`dailyMode`/`busyHourKpi` (§28) |
 | `handleChartOverlay(event, req)` | IPC handler `kpi:chartOverlay` — re-compute overlay per cluster |
 | `handleChartTimeline(event, req)` | IPC handler `kpi:chartTimeline` — garis agregat per-jam; (v1.7.0) daily → 1 titik/hari (Normal/Busy Hour) (§28) |
@@ -584,6 +587,7 @@ Sebelum build, siapkan:
 
 | Versi | Tanggal | Perubahan |
 |-------|---------|-----------|
+| 1.9.0 | 2026-07-14 | **Streaming parse — fix out-of-memory pada raw data besar (§32):** pipeline parse tidak lagi mematerialisasi CSV/baris enriched di JS heap. CSV diimpor jadi tabel DuckDB (`importCsv`), enrichment berjalan **per-chunk** (~2 juta nilai), hasil di-stage via temp-CSV + `read_csv` (`stageRows`, ~8× lebih cepat dari INSERT parameterized), lalu dedup/merge antar-file + pewarisan eNodeB→cell dipindah ke **SQL** (`buildCellMergeSql`/`buildEnodebMergeSql`, `arg_max` struct + `FILTER` — semantik identik dgn combine JS lama, diverifikasi integration test vs engine asli). Cache per-file dibatasi `CACHE_MAX_VALUES` (file besar tak di-cache). `resetDb`: `SET memory_limit` (~½ RAM) + `temp_directory` (spill; DB tetap `:memory:`, non-persisten). `main.ts`: heap V8 main process dinaikkan (`v8.setFlagsFromString --max-old-space-size`, ½ RAM clamp 4–16 GB). Hasil ukur (300k baris × 60 counter, 170 MB): parse 52 dtk, heap JS puncak <600 MB (selesai bahkan dgn heap dibatasi 768 MB) vs pipeline lama yang butuh beberapa GB dan crash OOM. **UI:** dark mode kini default (`data-theme="dark"` di `index.html` + store `theme: "dark"`; toggle Light tetap ada di Header). |
 | 1.0.0 | 2026-06-05 | Port awal dari `cr-monitoring-web` v1.3.1. Engine: DuckDB menggantikan AlaSQL + Papa Parse. Komunikasi: Electron IPC menggantikan Web Worker. Alur dua-fase (Generate → Calculate). `autoQuoteFormula` untuk formula compatibility. |
 | 1.1.0 | 2026-06-05 | **Build (VS 2026):** upgrade `node-gyp`→^12.3.0 & `@electron/rebuild`→^4.0.4, patch `fmt/format.h` (lihat §5). **Perf parse:** `insertRows` pakai 1 transaksi + chunk `~16000/C` (dari `~900/C`); loop enrichment precompute kolom counter per file (hapus ~87 juta `toLowerCase`). **Fix `autoQuoteFormula`:** fallback tokenizer untuk identifier ber-titik + hyphen + suffix unit (§8). **Chart:** toggle dynamic Y-axis Auto-fit/0-based (§19). **KPI Coverage:** deteksi & peringatan dini KPI yang counter-nya absen di CSV + opsi keluarkan dari agregasi (§18). |
 | 1.2.0 | 2026-06-19 | **Chart mode "Day Compare" (§20):** komparasi antar-jam (sumbu 0–23) dengan 1 garis per hari terpilih, multi-pilih hari, untuk satu KPI per panel. Reuse multi-panel Add Chart + filter cluster/scope + toggle Y-axis. Channel/handler baru `kpi:chartDayCompare`. **Outside Cluster (§21):** keanggotaan cluster kini **exact match** (cell: eNodeB ID + Local Cell ID; eNodeB file: eNodeB ID / NE Name). Cell/eNodeB di luar Cell List → bucket agregasi `outside cluster` & kolom Export Raw `Outside Cluster 1..N`. Fallback by-Local-Cell-ID (tak unik global) dihapus. **Chart layout (§22):** toggle **1/2 kolom** + tiap chart jadi **kartu yang bisa di-resize bebas** (tarik sudut kanan-bawah = lebar+tinggi, klik-ganda = reset). **B/A Timeline (§23):** mode "B/A Overlay" diganti **"B/A Timeline"** — satu garis agregat kontinu + pita latar Before (tint A)/After (tint B) + garis batas. |
@@ -595,6 +599,7 @@ Sebelum build, siapkan:
 | 1.7.1 | 2026-06-28 | **Jumlah cell unik per cluster (Scope list):** daftar **Clusters** di Scope kini menampilkan badge jumlah **cell unik** tiap cluster (cell yang benar-benar ada di data). `handleParse` mengembalikan `clusterCellCounts` (query `COUNT(DISTINCT entity_cell)` per cluster — via JOIN `cell_clusters` saat multi-cluster, agar cell di >1 cluster dihitung di tiap cluster). Store: state `clusterCellCounts`. `MultiSelect` menerima prop opsional `counts` (badge per opsi). |
 | 1.7.0 | 2026-06-28 | **Granularity Hourly/Daily + Busy Hour (§28):** toggle sidebar **Hourly↔Daily**; saat Daily ada sub-mode **Normal**/**Busy Hour** + dropdown **KPI acuan**. Date picker B/A jadi level-hari saat Daily. **Busy hour = network busy hour global per hari** (satu jam/hari memaksimalkan KPI acuan, MAX, agregat scope-wide) → semua agregasi (tabel B/A + chart) dibatasi ke jam itu. Tabel tetap Before/After per entitas; chart Timeline x-axis jadi per-hari (1 titik/hari). Engine: `busyHoursForWindow`, `aggregateGlobalWindow`, `tsFilter` di `aggregateEntity`/`aggregateHour`/`whereClause`, `handleQuery`/`handleChartTimeline` diperluas (payload `granularity`/`dailyMode`/`busyHourKpi`). Store: `granularity`/`dailyMode`/`busyHourKpiId` + `setGranularity`/`setDailyMode`/`setBusyHourKpi` (toggle saat results → auto re-Calculate). |
 | 1.6.0 | 2026-06-28 | **Mode Raw-only / Auto-KPI (§26):** Formula file kini **opsional**. Tanpanya, `autoKpiFormulas` mensintesis **satu KPI per kolom counter** (operator default `AVG`, dapat diganti per-KPI ke `SUM`/`MAX`/`MIN` via dropdown sidebar → `setKpiAgg`/`aggSql`); 15 KPI pertama auto-terpilih. Drop Formula file saat data sudah ter-parse → rebuild auto-KPI in-place (operator user dipertahankan via `prevAggOf`). Tipe `AggOp` + field `auto`/`counter`/`agg` di `KpiFormula`. **Dokumentasi Export Raw (§27):** fitur `RawExportPage`/`handleExportRaw` (sudah ada sejak era v1.2.0/§21, lihat kolom `Outside Cluster 1..N`) kini terdokumentasi lengkap — channel `kpi:exportRaw`/`kpi:exportProgress`/`kpi:openSaveDialog`/`kpi:writeTextFile` (§3), `state` fields `cellTableCounters`/`enodebTableCounters`/`cellClusterMap`/`enodebClusterMap`/`maxClusterCols` (§9). **Versi UI dinamis:** `package.json` di-bump `1.5.0`→`1.6.0`; modal Design System tak lagi hardcode `v1.0` — membaca versi via channel baru `app:getVersion` (`app.getVersion()`). |
+| 1.8.2 | 2026-07-10 | **Hardening keamanan lanjutan (§31):** tiga celah di luar allowlist formula v1.7.3 (§29). (1) **Injeksi SQL via nama kolom header CSV** — nama counter dari header CSV dulu masuk mentah ke DDL/SELECT DuckDB dibungkus `"…"` **tanpa escape**, sehingga header jahat (mis. `x" DOUBLE); COPY (SELECT …) TO 'file'; --`) bisa keluar dari kutip identifier & mengeksekusi SQL arbitrer di main process (Node). `quoteIdent()` (menggandakan `"` di dalam) dipakai di `createTable` + `selectList` export; diverifikasi terhadap **engine DuckDB asli** (payload jadi satu nama kolom literal, `COPY` tak jalan). Nilai data sudah aman (`insertRows` parameterized). (2) **IPC baca/tulis file tanpa batas** — `kpi:readTextFile`/`kpi:writeTextFile`/`handleExportRaw`/`kpi:parse` dulu menerima path **apa pun** dari renderer; `electron/pathGuard.ts` baru (`authorizePath`/`assertAuthorizedPath`) hanya mengizinkan path yang dipilih user via native dialog (temp demo diotorisasi di `writeTempFile`), sehingga renderer terkompromi tak bisa baca `id_rsa` / taruh `.bat` di Startup. (3) **Formula-injection CSV export** — sel diawali `= + - @`/tab/CR diberi prefiks `'` di ketiga escaper CSV (`csvEsc` di `handleExportRaw` + `KPIChart`, `esc` di `App`), sedangkan angka asli (mis. counter negatif) dibiarkan utuh. Nama counter sah (spasi/titik/unit/hyphen) & alur normal tak terpengaruh; typecheck electron + renderer bersih. |
 | 1.8.1 | 2026-07-08 | **Fix parser config CSV — quoted field multi-baris:** `parseCsvText` (`src/utils/csv.ts`) dulu memecah teks per baris SEBELUM parsing, sehingga field ber-quote yang mengandung newline (mis. `SQL Formula` panjang yang ditulis multi-baris di spreadsheet — kasus "PDCCH DTX Rate") terpotong → kurung tak seimbang → `Parser Error: syntax error at or near "AS"` menggagalkan seluruh `kpi:query`. Kini `parseCsvRecords` men-scan seluruh teks (RFC 4180): newline di dalam quote menjadi bagian field. **Defense-in-depth:** `isSafeQuotedFormula` menambah cek keseimbangan kurung — formula malformed terdegradasi ke `NULL AS kN` (KPI kosong) alih-alih memecahkan query. **Verifikasi Formula saat Generate:** `src/utils/formulaValidation.ts` (`validateFormulaFormat`/`validateKpiFormulas`) memvalidasi format tiap formula — mirror aturan engine (`ALLOWED_FUNCS` §29, keseimbangan kurung `()`/`[]`/`"`, tolak `;`/keyword SQL/karakter ilegal; identifier polos dianggap referensi counter karena kolom belum diketahui pra-parse). Dipanggil di `parseFiles()` **sebelum** `ipc.parse` (file raw belum disentuh DuckDB): ada formula invalid → `appState="error"` + daftar KPI & alasannya, Generate dibatalkan. Warning dini juga di-log saat file Formula dimuat (`loadConfigFile`); `parseKpiFormulas` kini melaporkan baris setengah-isi (nama tanpa formula / sebaliknya) via `errors`. Unit test baru `src/utils/csv.test.ts` + `src/utils/formulaValidation.test.ts`. |
 | 1.8.0 | 2026-07-06 | **Filter cluster di Scope Cell (§30):** saat scope = `cell`, sidebar menampilkan **"Filter by Cluster"** (multi-select + badge jumlah cell) yang menyaring daftar Cells ke cluster terpilih (kosong = semua). `handleParse` mengembalikan `cellClusterIndex` (`entity_cell → cluster[]`); store: state `cellClusterIndex`. **Kolom KPI di Export Raw (§27):** bila file **Formula KPI** dimuat, export raw (hourly & busy-hour) menambah **satu kolom per KPI formula** — ditempatkan **sebelum** kolom counter. Dihitung per-baris via `GROUP BY ALL` (tiap baris unik per entity+jam ⇒ grup 1 baris), lolos allowlist keamanan yang sama dengan `kpi:query` (formula ditolak / merujuk counter yang absen di tabel sumber → kolom kosong, bukan error), `CAST(... AS DOUBLE)` (hindari crash binding native pada `COUNT` + `GROUP BY ALL` + `ORDER BY`). `ExportRawParams` + `kpi:exportRaw` payload dapat field `kpis?`. |
 | 1.7.3 | 2026-07-02 | **Keamanan (§29):** hardening SQL injection via kolom `SQL Formula` di Formula CSV — allowlist `isSafeQuotedFormula` (hanya `ALLOWED_FUNCS` + aritmetika; formula ditolak → `NULL`), `resetDb()` mematikan autoinstall/autoload extension DuckDB (blok vektor jaringan httpfs), validasi input IPC (`finiteNum`/`safeWin`/`safeScope` sebelum interpolasi SQL), hardening Electron (`setWindowOpenHandler` deny + `will-navigate` lock origin, CSP produksi, `path.basename` di `writeTempFile`). |
@@ -792,7 +797,9 @@ meng-upload ulang 1 dari 2 file counter memaksa kedua file di-parse ulang.
 - Mengubah **Cell List** meng-invalidasi seluruh cache file (sig berubah) → semua di-parse ulang
   (wajar: definisi cluster berubah). Mengubah file **counter** tidak menyentuh file lain.
 - Cache menyimpan baris enriched di JS heap (selain salinan DuckDB) → pemakaian memori naik;
-  trade-off yang disengaja demi parse inkremental.
+  trade-off yang disengaja demi parse inkremental. **(v1.9.0)** Dibatasi: hanya file dengan
+  `rows × kolom ≤ CACHE_MAX_VALUES` (2 juta nilai) yang di-cache; file besar selalu di-parse
+  ulang (log: "too large for the incremental-parse cache") agar heap tak tersandera (§32).
 
 ---
 
@@ -1027,3 +1034,110 @@ di atas daftar Cells:
   di `Sidebar` (seperti `yFit`/ukuran panel §22), tidak dipersist.
 - Filter ini murni **penyaring picker** — payload `kpi:query` tetap `scopeSel` (daftar cell
   terpilih); engine tidak berubah.
+
+---
+
+## 31. Security Hardening Lanjutan — Identifier, IPC File Path, CSV Export (v1.8.2)
+
+**File:** `electron/duckdb-handler.ts` (`quoteIdent`, `csvEsc`, guard `handleParse`/`handleExportRaw`),
+`electron/pathGuard.ts` (**baru**), `electron/main.ts` (otorisasi path dialog + guard read/write),
+`src/components/KPIChart.tsx` (`csvEsc`), `src/App.tsx` (`esc`).
+
+Melengkapi §29 (allowlist formula v1.7.3). Threat model tetap sama: **isi CSV yang dipilih user
+adalah input tak tepercaya** (file bisa diterima dari kolega / diunduh). §29 mengunci kolom
+`SQL Formula`; §31 menutup **tiga vektor bersaudara** yang tersisa.
+
+### 1. Injeksi SQL via nama kolom header CSV (utama)
+
+Nama counter diambil dari **header CSV** (`readCsv` → `Object.keys`) dan dulu disisipkan mentah ke
+DDL/SELECT DuckDB dibungkus `"…"` **tanpa escape**. Karena `conn.exec` mengeksekusi banyak statement
+dipisah `;` (dipakai sendiri di `resetDb`), sebuah header seperti
+`x" DOUBLE); COPY (SELECT …) TO 'C:/…/Startup/pwn.bat'; --` bisa keluar dari kutip identifier dan
+menjalankan SQL arbitrer di **main process (Node)** — mis. `COPY … TO` menulis file lokal (persistence),
+`read_text`/`ATTACH` membaca file lokal. Mematikan httpfs (§29) **tidak** memblok fungsi file lokal inti ini.
+
+- **Fix:** `quoteIdent(name)` menggandakan setiap `"` di dalam nama (`"` → `""`), dipakai di
+  `createTable` (DDL) dan `selectList` **Export Raw**. Payload jadi **satu nama kolom literal** —
+  tak ada jeda statement.
+- **Verifikasi:** integration test terhadap **engine DuckDB asli** membuktikan builder lama menulis
+  file `COPY` (kerentanan tereproduksi) sementara builder baru memblokirnya; nama counter sah
+  (spasi/titik/unit `(ms)`/hyphen `L.E-RAB`) round-trip **byte-identik** + agregat tetap jalan.
+- Nilai **data** tak pernah jadi masalah — `insertRows` memakai parameter `?` (bukan interpolasi).
+
+### 2. IPC baca/tulis file path tanpa batas
+
+`kpi:readTextFile`, `kpi:writeTextFile`, `handleExportRaw`, dan `kpi:parse` dulu menerima **path apa
+pun** dari renderer. Sendirian butuh XSS renderer untuk dieksploitasi (tak ada `dangerouslySetInnerHTML`),
+tapi menghapus lapisan pertahanan: satu celah renderer → filesystem penuh.
+
+- **Fix:** `electron/pathGuard.ts` — `authorizePath(p)` dipanggil pada **setiap hasil dialog**
+  (`kpi:openFileDialog`/`kpi:openSaveDialog`) dan pada temp file demo (`writeTempFile`); path
+  di-canonicalize via `path.resolve` (Set). `assertAuthorizedPath(p)` menggerbangi keempat sink di
+  atas → renderer terkompromi tak bisa membaca `id_rsa` atau menulis `.bat` ke folder Startup.
+- Alur sah tak berubah: config CSV & counter file selalu lewat `openFileDialog`; export lewat
+  `openSaveDialog`; demo lewat `writeTempFile` (diotorisasi). Diverifikasi dengan menjalankan modul
+  `pathGuard` terkompilasi (path tak-dipilih ditolak; path dipilih diizinkan, termasuk normalisasi
+  `..`/backslash).
+
+### 3. Spreadsheet formula-injection pada CSV export
+
+Nama cell/eNodeB/cluster berasal dari isi CSV. Sel export yang diawali `= + - @` (atau tab/CR) bisa
+dieksekusi Excel/Sheets saat file dibuka.
+
+- **Fix:** ketiga fungsi escape CSV (`csvEsc` di `handleExportRaw` main + `KPIChart`, `esc` di `App`)
+  memberi prefiks `'` untuk sel semacam itu **kecuali** ia angka finite (mis. counter negatif `-5`
+  dibiarkan utuh) via `Number.isFinite(Number(s))`.
+
+> **Sisa risiko (belum ditutup):** tak ada lagi yang menonjol dari trio ini. Guard `kpi:parse` (poin 2)
+> juga menutup potensi info-disclosure via path CSV sembarang yang sebelumnya ditandai. Jangan
+> memperlebar `ALLOWED_FUNCS` (§29) atau melewati `quoteIdent`/`assertAuthorizedPath` di jalur baru.
+
+---
+
+## 32. Streaming Parse — Fix Out-of-Memory pada Raw Data Besar (v1.9.0)
+
+**File:** `electron/duckdb-handler.ts` (`importCsv`, `stageRows`, `enrichCellFile`/`enrichEnodebFile`
+chunked, `buildCellMergeSql`/`buildEnodebMergeSql`, `getFileParse`, `handleParse`, `resetDb`),
+`electron/main.ts` (heap V8).
+
+**Masalah:** upload raw data besar membuat app crash "out of memory". Pipeline lama menahan
+3–4 salinan dataset di JS heap sekaligus (heap V8 main process default ~4 GB):
+(1) `readCsv` mematerialisasi seluruh CSV sebagai array objek JS (semua string, salinan terbesar);
+(2) `rowsMap` enriched penuh per file; (3) `fileParseCache` menahan salinan enriched permanen
+tanpa batas; (4) combine di `handleParse` meng-clone semua baris lagi.
+
+**Arsitektur baru (semua salinan besar pindah ke DuckDB native, spillable):**
+
+```
+importCsv:   CREATE TEMP TABLE raw_import AS SELECT row_number() AS __rn, *
+             FROM read_csv_auto(path, all_varchar=true)      ← CSV tak pernah jadi array JS
+loop chunk:  SELECT * FROM raw_import WHERE __rn ∈ (a, b]    ← ~2 juta nilai per chunk
+             → enrich per-baris di JS (parseTimestamp/resolveCell/numOrNull — logika lama utuh)
+             → stageRows: chunk → temp CSV → INSERT INTO stg_cell_i SELECT read_csv(...)
+merge SQL:   CREATE TABLE cell_counters AS WITH g AS (GROUP BY key:
+               arg_min({'v':meta}, seq)  = meta baris pertama,
+               arg_max({'v':cnt}, seq) FILTER (file punya kolom) = last-wins TERMASUK NULL,
+               MAX(CASE …) set-flag      = bedakan "di-set NULL" vs "tak pernah di-set")
+             SELECT … CASE flag THEN val ELSE eh.cnt END      ← pewarisan eNodeB per jam
+             FROM g LEFT JOIN eh (enodeb_counters per enodeb_id + floor-hour)
+```
+
+- **Semantik identik** dengan combine JS lama — dedup dalam file (baris terakhir menang), merge
+  antar-file per counter (file terakhir yang PUNYA kolom menang walau nilainya NULL), pewarisan
+  hanya untuk counter yang tak pernah di-set file cell. Diverifikasi integration test end-to-end
+  terhadap engine DuckDB asli (fixtures multi-file + dup key + null-overwrite + multi-cluster +
+  outside cluster + cache round-trip + export raw).
+- **`stageRows` via temp-CSV** (`SPILL_DIR`): `read_csv(columns={eksplisit}, allow_quoted_nulls=false)`
+  — unquoted kosong = NULL, `""` = string kosong; ~8× lebih cepat dari multi-VALUES parameterized
+  (terukur 5,7 dtk vs 43 dtk per 100k×65). `seq` global monoton = urutan upload, kunci last-wins.
+- **Cache §24 dibatasi** `CACHE_MAX_VALUES` (2 juta nilai): file besar tidak di-cache (re-parse
+  saat re-upload file lain — trade-off sadar; file kecil tetap inkremental).
+- **`resetDb`:** `SET memory_limit` ≈ ½ RAM + `SET temp_directory` → agregasi/import besar spill
+  ke disk. DB tetap `:memory:` — tidak ada data persisten antar sesi; file spill dibersihkan DuckDB.
+- **`main.ts`:** `v8.setFlagsFromString('--max-old-space-size=…')` (½ RAM, clamp 4–16 GB) —
+  belt-and-suspenders; `app.commandLine js-flags` TIDAK mempan untuk main process.
+- **Hasil ukur** (300k baris × 60 counter, 170 MB): parse 52 dtk; heap JS puncak < 600 MB dan
+  selesai bahkan saat heap dibatasi 768 MB. Pipeline lama: ratusan detik + beberapa GB heap → OOM.
+- **Keamanan:** nama kolom tetap lewat `quoteIdent` di union/merge/staging DDL; nilai lewat CSV
+  escape RFC 4180 (`stageCsvVal`) — tidak ada interpolasi nilai ke SQL. Path CSV tetap digerbangi
+  `assertAuthorizedPath` (§31).
