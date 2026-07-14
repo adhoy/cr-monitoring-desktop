@@ -2,8 +2,18 @@ import { app, BrowserWindow, ipcMain, dialog, session } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
+import v8 from 'v8'
 import { registerDuckDBHandlers } from './duckdb-handler'
 import { authorizePath, assertAuthorizedPath } from './pathGuard'
+
+// Raise the main-process V8 heap ceiling before any large parse allocates. The
+// parse pipeline streams in chunks so the heap should stay small, but the V8
+// default (~4 GB) is a hard crash ("out of memory") if anything does grow —
+// give it half of physical RAM, clamped to 4–16 GB. Note this must be
+// setFlagsFromString: app.commandLine js-flags do not reach the main process,
+// whose V8 is already initialised by the time this file runs.
+const heapMb = Math.min(16384, Math.max(4096, Math.floor(os.totalmem() / (1024 * 1024) / 2)))
+v8.setFlagsFromString(`--max-old-space-size=${heapMb}`)
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
 

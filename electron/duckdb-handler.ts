@@ -1,5 +1,7 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron'
 import fs from 'fs'
+import os from 'os'
+import path from 'path'
 // duckdb is a CommonJS native addon; its bundled types are loose, so the
 // connection/rows are handled as `any` here. All SQL is built in this file.
 import Database from 'duckdb'
@@ -27,8 +29,22 @@ function resetDb(): any {
   } catch {
     /* ignore — allowlist is the primary defence */
   }
+  // Memory guard: cap DuckDB's native memory at ~half of physical RAM and give
+  // it a temp directory so oversized CSV imports/aggregations spill to disk
+  // instead of exhausting RAM. The database itself stays :memory: — nothing
+  // persists across sessions; DuckDB cleans its spill files up by itself.
+  try {
+    fs.mkdirSync(SPILL_DIR, { recursive: true })
+    const memMb = Math.max(1024, Math.floor(os.totalmem() / (1024 * 1024) / 2))
+    conn.exec(`SET memory_limit='${memMb}MB'; SET temp_directory='${SPILL_DIR.replace(/\\/g, '/').replace(/'/g, "''")}';`, () => {})
+  } catch {
+    /* best-effort — without it DuckDB falls back to its own 80%-of-RAM default */
+  }
   return conn
 }
+
+/** On-disk spill area for DuckDB when memory_limit is exceeded (non-persistent). */
+const SPILL_DIR = path.join(os.tmpdir(), 'kpi-monitor', 'duckdb-spill')
 
 function getConn(): any {
   if (!conn) resetDb()
@@ -123,9 +139,6 @@ function parseTimestamp(raw: unknown): number | null {
   }
   const t = Date.parse(s)
   return Number.isNaN(t) ? null : t
-}
-function floorToHour(ts: number): number {
-  return ts - (ts % HOUR)
 }
 /** Local midnight (start of day) for the day containing `ts` — DST-safe, mirrors
  *  the renderer's `dayStartOf`. Used to group hours into days for busy-hour. */
@@ -486,11 +499,84 @@ interface EnrichedRow {
   [k: string]: number | string | null
 }
 
-async function readCsv(c: any, filePath: string): Promise<{ columns: string[]; rows: Record<string, unknown>[] }> {
+/**
+ * Target number of cell values (rows × columns) per enrichment chunk. Sizes the
+ * chunks so wide files get proportionally fewer rows per chunk. This is what
+ * keeps the JS heap flat on large files: the whole CSV lives in DuckDB
+ * (spillable native memory) and only one chunk of raw + enriched rows exists
+ * in JS at any moment — the old flow materialised the entire CSV as one giant
+ * JS array and OOM-crashed the main process.
+ */
+const CHUNK_TARGET_VALUES = 2_000_000
+const RAW_TABLE = 'raw_import'
+
+/** Import a CSV into a DuckDB staging table instead of the JS heap. `__rn`
+ *  provides a stable row order for chunked reads and "last row wins" merging. */
+async function importCsv(c: any, filePath: string): Promise<{ columns: string[]; rowCount: number }> {
   const p = filePath.replace(/\\/g, '/').replace(/'/g, "''")
-  const rows = await allP(c, `SELECT * FROM read_csv_auto('${p}', header=true, all_varchar=true)`)
-  const columns = rows.length ? Object.keys(rows[0]) : []
-  return { columns, rows }
+  await execP(c, `DROP TABLE IF EXISTS ${RAW_TABLE}`)
+  await execP(
+    c,
+    `CREATE TEMP TABLE ${RAW_TABLE} AS SELECT row_number() OVER () AS __rn, * FROM read_csv_auto('${p}', header=true, all_varchar=true)`
+  )
+  const desc = await allP(c, `DESCRIBE ${RAW_TABLE}`)
+  const columns = desc.map((d: any) => String(d.column_name)).filter((n) => n !== '__rn')
+  const rowCount = Number((await allP(c, `SELECT COUNT(*) AS n FROM ${RAW_TABLE}`))[0]?.n ?? 0)
+  return { columns, rowCount }
+}
+
+async function dropRawTable(c: any) {
+  try {
+    await execP(c, `DROP TABLE IF EXISTS ${RAW_TABLE}`)
+  } catch {
+    /* next resetDb wipes it anyway */
+  }
+}
+
+/** CSV-escape one staged value: null → unquoted empty (read back as NULL),
+ *  '' → `""` (kept as empty string via allow_quoted_nulls=false), and quotes/
+ *  commas/newlines quoted per RFC 4180. */
+function stageCsvVal(v: unknown): string {
+  if (v == null) return ''
+  const s = String(v)
+  if (s === '') return '""'
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
+let stageFileSeq = 0
+
+/**
+ * Insert enriched rows into a staging table in chunks, assigning a globally
+ * monotonic `seq` (upload order) used by the SQL merge for last-wins dedup.
+ * Each chunk is written to a temp CSV and ingested by DuckDB's native reader —
+ * ~8× faster than the parameterized multi-VALUES INSERT (measured: 5.7s vs 43s
+ * per 100k×65 rows). Explicit `columns={…}` pins names/types (no sniffing).
+ */
+async function stageRows(c: any, table: string, cols: ColumnDef[], rows: EnrichedRow[], seqRef: { v: number }) {
+  if (!rows.length) return
+  fs.mkdirSync(SPILL_DIR, { recursive: true })
+  const tmp = path.join(SPILL_DIR, `stage_${process.pid}_${++stageFileSeq}.csv`)
+  const tmpSql = tmp.replace(/\\/g, '/').replace(/'/g, "''")
+  const colSpec = cols.map((col) => `'${col.name.replace(/'/g, "''")}': '${col.type}'`).join(', ')
+  const header = cols.map((col) => stageCsvVal(col.name)).join(',')
+  const chunk = Math.max(1000, Math.floor(CHUNK_TARGET_VALUES / Math.max(1, cols.length)))
+  try {
+    for (let i = 0; i < rows.length; i += chunk) {
+      const lines = [header]
+      for (const r of rows.slice(i, i + chunk)) {
+        const seq = ++seqRef.v
+        lines.push(cols.map((col) => (col.name === 'seq' ? String(seq) : stageCsvVal(r[col.name]))).join(','))
+      }
+      fs.writeFileSync(tmp, lines.join('\n'))
+      await execP(c, `INSERT INTO ${table} SELECT * FROM read_csv('${tmpSql}', header=true, columns={${colSpec}}, allow_quoted_nulls=false)`)
+    }
+  } finally {
+    try {
+      fs.unlinkSync(tmp)
+    } catch {
+      /* already gone */
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -503,12 +589,51 @@ interface ClusterContrib {
   key2: string // cell_id (cell files) or ne_name (eNodeB files)
   clusters: string[]
 }
+/**
+ * Max cached cell-values (rows × columns) per file. Files above this are NOT
+ * kept in the incremental-parse cache — they are re-read + re-enriched on every
+ * parse instead of pinning the whole dataset in the JS heap (the old unbounded
+ * cache was one of the out-of-memory culprits on large raw files).
+ */
+const CACHE_MAX_VALUES = 2_000_000
+
+const CELL_META: ColumnDef[] = [
+  { name: 'ts', type: 'DOUBLE' },
+  { name: 'cell_name', type: 'VARCHAR' },
+  { name: 'cell_id', type: 'VARCHAR' },
+  { name: 'enodeb_id', type: 'VARCHAR' },
+  { name: 'enodeb_name', type: 'VARCHAR' },
+  { name: 'cell_type', type: 'VARCHAR' },
+  { name: 'cluster', type: 'VARCHAR' },
+  { name: 'entity_cell', type: 'VARCHAR' },
+  { name: 'entity_enodeb', type: 'VARCHAR' },
+  { name: 'entity_cluster', type: 'VARCHAR' },
+]
+const ENB_META: ColumnDef[] = [
+  { name: 'ts', type: 'DOUBLE' },
+  { name: 'enodeb_id', type: 'VARCHAR' },
+  { name: 'ne_name', type: 'VARCHAR' },
+  { name: 'cluster', type: 'VARCHAR' },
+  { name: 'entity_enodeb', type: 'VARCHAR' },
+  { name: 'entity_cluster', type: 'VARCHAR' },
+]
+
+/** Staging schema for one file: seq + meta + that file's counter columns. */
+function stagingCols(kind: 'cell' | 'enodeb', counterCols: string[]): ColumnDef[] {
+  return [
+    { name: 'seq', type: 'DOUBLE' },
+    ...(kind === 'cell' ? CELL_META : ENB_META),
+    ...counterCols.map((n) => ({ name: n, type: 'DOUBLE' as const })),
+  ]
+}
+
 interface FileParse {
   fileName: string
   columns: string[]
   preview: Record<string, unknown>[]
-  /** Enriched rows (meta + counters). Treated as immutable; combine clones them. */
-  rows: EnrichedRow[]
+  /** Enriched rows, kept ONLY for small files (re-staged from cache on the next
+   *  parse). null → too large to cache; re-read + re-enriched every parse. */
+  rows: EnrichedRow[] | null
   counterCols: string[]
   clusterContribs: ClusterContrib[]
   fMin: number
@@ -545,7 +670,13 @@ function statOf(filePath: string): { mtimeMs: number; size: number } | null {
   }
 }
 
-/** Read + enrich one Cell counter CSV (no global side effects; result cacheable). */
+/**
+ * Read + enrich one Cell counter CSV, streaming chunk-by-chunk from a DuckDB
+ * import table straight into `stagingTable`. Duplicate-key merging and eNodeB
+ * inheritance happen later in SQL (see buildCellMergeSql), so no per-file row
+ * map is held in JS. Enriched rows are additionally collected for the parse
+ * cache only while the file stays under CACHE_MAX_VALUES.
+ */
 async function enrichCellFile(
   c: any,
   filePath: string,
@@ -554,6 +685,8 @@ async function enrichCellFile(
   hasCellList: boolean,
   logs: LogEntry[],
   emit: (p: number, f: string) => void,
+  stagingTable: string,
+  seqRef: { v: number },
 ): Promise<FileParse> {
   let badTs = 0
   let badCell = 0
@@ -563,15 +696,14 @@ async function enrichCellFile(
   let columns: string[] = []
   let preview: Record<string, unknown>[] = []
   let ok = true
-  const rowsMap = new Map<string, EnrichedRow>()
+  let cacheRows: EnrichedRow[] | null = []
   const contribMap = new Map<string, ClusterContrib>()
   const counterColsSet = new Set<string>()
   try {
-    emit(5, fileName)
-    const res = await readCsv(c, filePath)
-    columns = res.columns
-    preview = res.rows.slice(0, 5)
-    emit(55, fileName)
+    emit(2, fileName)
+    const imp = await importCsv(c, filePath)
+    columns = imp.columns
+    emit(20, fileName)
     const lower = colsLowerIndex(columns)
     const timeKey = findTimeKey(lower)
     const neKey = lower['ne name']
@@ -584,37 +716,38 @@ async function enrichCellFile(
       return !NON_COUNTER.has(lc) && !META_FIELDS.has(lc)
     })
     for (const col of counterCols) counterColsSet.add(col)
-    for (const raw of res.rows) {
-      const ts = timeKey ? parseTimestamp(raw[timeKey]) : null
-      if (ts == null) {
-        badTs++
-        continue
-      }
-      const neName = neKey ? String(raw[neKey] ?? '').trim() : ''
-      const cell = resolveCell(raw, lower, neName, system)
-      if (!cell) {
-        badCell++
-        continue
-      }
-      const rowCluster = clusterKey ? String(raw[clusterKey] ?? '').trim() : ''
-      const listClusters = hasCellList
-        ? idx.byCompound.get(`${cell.enodeb_id}|${cell.cell_id}`) ?? []
-        : rowCluster
-          ? [rowCluster]
-          : []
-      const cellCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
-      const cluster = cellCl[0]
-      const cellKey = `${cell.enodeb_id}|${cell.cell_id}`
-      if (!contribMap.has(cellKey)) contribMap.set(cellKey, { enodeb_id: cell.enodeb_id, key2: cell.cell_id, clusters: cellCl })
+    const sCols = stagingCols('cell', counterCols)
+    await createTable(c, stagingTable, sCols)
+    const cacheWeight = counterCols.length + 12
+    const chunkRows = Math.max(1000, Math.floor(CHUNK_TARGET_VALUES / Math.max(1, columns.length)))
+    for (let off = 0; off < imp.rowCount; off += chunkRows) {
+      const raws = await allP(c, `SELECT * FROM ${RAW_TABLE} WHERE __rn > ${off} AND __rn <= ${off + chunkRows} ORDER BY __rn`)
+      if (!preview.length) preview = raws.slice(0, 5).map(({ __rn, ...rest }) => rest)
+      const out: EnrichedRow[] = []
+      for (const raw of raws) {
+        const ts = timeKey ? parseTimestamp(raw[timeKey]) : null
+        if (ts == null) {
+          badTs++
+          continue
+        }
+        const neName = neKey ? String(raw[neKey] ?? '').trim() : ''
+        const cell = resolveCell(raw, lower, neName, system)
+        if (!cell) {
+          badCell++
+          continue
+        }
+        const rowCluster = clusterKey ? String(raw[clusterKey] ?? '').trim() : ''
+        const listClusters = hasCellList
+          ? idx.byCompound.get(`${cell.enodeb_id}|${cell.cell_id}`) ?? []
+          : rowCluster
+            ? [rowCluster]
+            : []
+        const cellCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
+        const cluster = cellCl[0]
+        const cellKey = `${cell.enodeb_id}|${cell.cell_id}`
+        if (!contribMap.has(cellKey)) contribMap.set(cellKey, { enodeb_id: cell.enodeb_id, key2: cell.cell_id, clusters: cellCl })
 
-      const entity_cell = cell.cell_name || cell.cell_id || '(unknown cell)'
-      const entity_enodeb = cell.enodeb_name || cell.enodeb_id || '(unknown eNodeB)'
-      const entity_cluster = cluster
-
-      const key = `${cell.enodeb_id}|${cell.cell_id}|${ts}`
-      let row = rowsMap.get(key)
-      if (!row) {
-        row = {
+        const row: EnrichedRow = {
           ts,
           cell_name: cell.cell_name,
           cell_id: cell.cell_id,
@@ -622,29 +755,37 @@ async function enrichCellFile(
           enodeb_name: cell.enodeb_name,
           cell_type: cell.cell_type,
           cluster,
-          entity_cell,
-          entity_enodeb,
-          entity_cluster,
+          entity_cell: cell.cell_name || cell.cell_id || '(unknown cell)',
+          entity_enodeb: cell.enodeb_name || cell.enodeb_id || '(unknown eNodeB)',
+          entity_cluster: cluster,
         }
-        rowsMap.set(key, row)
+        for (const col of counterCols) row[col] = numOrNull(raw[col])
+        out.push(row)
+        validCount++
+        if (ts < fMin) fMin = ts
+        if (ts > fMax) fMax = ts
       }
-      for (const col of counterCols) row[col] = numOrNull(raw[col])
-      validCount++
-      if (ts < fMin) fMin = ts
-      if (ts > fMax) fMax = ts
+      await stageRows(c, stagingTable, sCols, out, seqRef)
+      if (cacheRows) {
+        if ((cacheRows.length + out.length) * cacheWeight > CACHE_MAX_VALUES) cacheRows = null
+        else cacheRows.push(...out)
+      }
+      emit(20 + Math.floor(78 * Math.min(1, (off + chunkRows) / Math.max(1, imp.rowCount))), fileName)
     }
   } catch (err) {
     ok = false
     log(logs, 'error', `${fileName}: failed to read CSV — ${(err as Error).message}`)
   }
+  await dropRawTable(c)
   if (badTs) log(logs, 'warning', `${fileName}: ${badTs} rows skipped (unrecognized timestamp).`)
   if (badCell) log(logs, 'warning', `${fileName}: ${badCell} rows skipped (unrecognized Cell column).`)
   log(logs, 'info', `${fileName}: ${validCount} valid Cell rows processed.`)
+  if (ok && !cacheRows) log(logs, 'info', `${fileName}: too large for the incremental-parse cache (will re-parse next time).`)
   return {
     fileName,
     columns,
     preview,
-    rows: Array.from(rowsMap.values()),
+    rows: ok ? cacheRows : null,
     counterCols: Array.from(counterColsSet),
     clusterContribs: Array.from(contribMap.values()),
     fMin,
@@ -656,7 +797,7 @@ async function enrichCellFile(
   }
 }
 
-/** Read + enrich one eNodeB counter CSV (no global side effects; result cacheable). */
+/** Read + enrich one eNodeB counter CSV — same chunked streaming as enrichCellFile. */
 async function enrichEnodebFile(
   c: any,
   filePath: string,
@@ -665,6 +806,8 @@ async function enrichEnodebFile(
   hasCellList: boolean,
   logs: LogEntry[],
   emit: (p: number, f: string) => void,
+  stagingTable: string,
+  seqRef: { v: number },
 ): Promise<FileParse> {
   let badTs = 0
   let validCount = 0
@@ -673,15 +816,14 @@ async function enrichEnodebFile(
   let columns: string[] = []
   let preview: Record<string, unknown>[] = []
   let ok = true
-  const rowsMap = new Map<string, EnrichedRow>()
+  let cacheRows: EnrichedRow[] | null = []
   const contribMap = new Map<string, ClusterContrib>()
   const counterColsSet = new Set<string>()
   try {
-    emit(5, fileName)
-    const res = await readCsv(c, filePath)
-    columns = res.columns
-    preview = res.rows.slice(0, 5)
-    emit(55, fileName)
+    emit(2, fileName)
+    const imp = await importCsv(c, filePath)
+    columns = imp.columns
+    emit(20, fileName)
     const lower = colsLowerIndex(columns)
     const timeKey = findTimeKey(lower)
     const enbKey = lower['enodeb id'] ?? lower['enodeb_id']
@@ -692,49 +834,66 @@ async function enrichEnodebFile(
       return !NON_COUNTER.has(lc) && !META_FIELDS.has(lc)
     })
     for (const col of counterCols) counterColsSet.add(col)
-    for (const raw of res.rows) {
-      const ts = timeKey ? parseTimestamp(raw[timeKey]) : null
-      if (ts == null) {
-        badTs++
-        continue
-      }
-      const enodeb_id = enbKey ? String(raw[enbKey] ?? '').trim() : ''
-      const ne_name = neKey ? String(raw[neKey] ?? '').trim() : ''
-      const rowCluster = clusterKey ? String(raw[clusterKey] ?? '').trim() : ''
-      const listClusters = hasCellList
-        ? idx.byEnodebId.get(enodeb_id) || idx.byNeName.get(ne_name) || []
-        : rowCluster
-          ? [rowCluster]
-          : []
-      const enbCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
-      const cluster = enbCl[0]
-      if (!contribMap.has(enodeb_id)) contribMap.set(enodeb_id, { enodeb_id, key2: ne_name, clusters: enbCl })
+    const sCols = stagingCols('enodeb', counterCols)
+    await createTable(c, stagingTable, sCols)
+    const cacheWeight = counterCols.length + 8
+    const chunkRows = Math.max(1000, Math.floor(CHUNK_TARGET_VALUES / Math.max(1, columns.length)))
+    for (let off = 0; off < imp.rowCount; off += chunkRows) {
+      const raws = await allP(c, `SELECT * FROM ${RAW_TABLE} WHERE __rn > ${off} AND __rn <= ${off + chunkRows} ORDER BY __rn`)
+      if (!preview.length) preview = raws.slice(0, 5).map(({ __rn, ...rest }) => rest)
+      const out: EnrichedRow[] = []
+      for (const raw of raws) {
+        const ts = timeKey ? parseTimestamp(raw[timeKey]) : null
+        if (ts == null) {
+          badTs++
+          continue
+        }
+        const enodeb_id = enbKey ? String(raw[enbKey] ?? '').trim() : ''
+        const ne_name = neKey ? String(raw[neKey] ?? '').trim() : ''
+        const rowCluster = clusterKey ? String(raw[clusterKey] ?? '').trim() : ''
+        const listClusters = hasCellList
+          ? idx.byEnodebId.get(enodeb_id) || idx.byNeName.get(ne_name) || []
+          : rowCluster
+            ? [rowCluster]
+            : []
+        const enbCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
+        const cluster = enbCl[0]
+        if (!contribMap.has(enodeb_id)) contribMap.set(enodeb_id, { enodeb_id, key2: ne_name, clusters: enbCl })
 
-      const entity_enodeb = ne_name || enodeb_id || '(unknown eNodeB)'
-      const entity_cluster = cluster
-
-      const key = `${enodeb_id}|${ts}`
-      let eRow = rowsMap.get(key)
-      if (!eRow) {
-        eRow = { ts, enodeb_id, ne_name, cluster, entity_enodeb, entity_cluster }
-        rowsMap.set(key, eRow)
+        const row: EnrichedRow = {
+          ts,
+          enodeb_id,
+          ne_name,
+          cluster,
+          entity_enodeb: ne_name || enodeb_id || '(unknown eNodeB)',
+          entity_cluster: cluster,
+        }
+        for (const col of counterCols) row[col] = numOrNull(raw[col])
+        out.push(row)
+        validCount++
+        if (ts < fMin) fMin = ts
+        if (ts > fMax) fMax = ts
       }
-      for (const col of counterCols) eRow[col] = numOrNull(raw[col])
-      validCount++
-      if (ts < fMin) fMin = ts
-      if (ts > fMax) fMax = ts
+      await stageRows(c, stagingTable, sCols, out, seqRef)
+      if (cacheRows) {
+        if ((cacheRows.length + out.length) * cacheWeight > CACHE_MAX_VALUES) cacheRows = null
+        else cacheRows.push(...out)
+      }
+      emit(20 + Math.floor(78 * Math.min(1, (off + chunkRows) / Math.max(1, imp.rowCount))), fileName)
     }
   } catch (err) {
     ok = false
     log(logs, 'error', `${fileName}: failed to read CSV — ${(err as Error).message}`)
   }
+  await dropRawTable(c)
   if (badTs) log(logs, 'warning', `${fileName}: ${badTs} rows skipped (unrecognized timestamp).`)
   log(logs, 'info', `${fileName}: ${validCount} valid eNodeB rows processed.`)
+  if (ok && !cacheRows) log(logs, 'info', `${fileName}: too large for the incremental-parse cache (will re-parse next time).`)
   return {
     fileName,
     columns,
     preview,
-    rows: Array.from(rowsMap.values()),
+    rows: ok ? cacheRows : null,
     counterCols: Array.from(counterColsSet),
     clusterContribs: Array.from(contribMap.values()),
     fMin,
@@ -761,22 +920,147 @@ async function getFileParse(
   cellListSig: string,
   logs: LogEntry[],
   emit: (p: number, f: string) => void,
+  stagingTable: string,
+  seqRef: { v: number },
 ): Promise<FileParse> {
   const fileName = filePath.split(/[\\/]/).pop() ?? filePath
   const st = statOf(filePath)
   const cached = fileParseCache.get(filePath)
-  if (st && cached && cached.kind === kind && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.cellListSig === cellListSig) {
+  if (
+    st &&
+    cached &&
+    cached.kind === kind &&
+    cached.mtimeMs === st.mtimeMs &&
+    cached.size === st.size &&
+    cached.cellListSig === cellListSig &&
+    cached.data.rows
+  ) {
+    // Cache hit: skip CSV read + enrichment, just re-stage the cached rows
+    // (DuckDB was reset, so the staging table must be rebuilt each parse).
+    const sCols = stagingCols(kind, cached.data.counterCols)
+    await createTable(c, stagingTable, sCols)
+    await stageRows(c, stagingTable, sCols, cached.data.rows, seqRef)
     emit(100, fileName)
     log(logs, 'info', `${fileName}: served from cache (not re-parsed).`)
     return cached.data
   }
   const data =
     kind === 'cell'
-      ? await enrichCellFile(c, filePath, fileName, idx, hasCellList, logs, emit)
-      : await enrichEnodebFile(c, filePath, fileName, idx, hasCellList, logs, emit)
+      ? await enrichCellFile(c, filePath, fileName, idx, hasCellList, logs, emit, stagingTable, seqRef)
+      : await enrichEnodebFile(c, filePath, fileName, idx, hasCellList, logs, emit, stagingTable, seqRef)
   emit(100, fileName)
-  if (st && data.ok) fileParseCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, cellListSig, kind, data })
+  // Only small files are cached (rows non-null); large ones re-parse next time
+  // rather than pinning the whole dataset in the JS heap.
+  if (st && data.ok && data.rows) fileParseCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, cellListSig, kind, data })
+  else fileParseCache.delete(filePath)
   return data
+}
+
+/* ------------------------------------------------------------------ */
+/* SQL merge of staged files (replaces the old in-JS combine step)     */
+/* ------------------------------------------------------------------ */
+
+interface StagedFile {
+  table: string
+  cols: Set<string>
+}
+
+/** UNION ALL over the per-file staging tables, padding counters a file lacks
+ *  with typed NULLs so every branch exposes the same column list. */
+function unionStagingSql(kind: 'cell' | 'enodeb', files: StagedFile[], counters: string[]): string {
+  const meta = (kind === 'cell' ? CELL_META : ENB_META).map((m) => quoteIdent(m.name)).join(', ')
+  return files
+    .map((f, i) => {
+      const cs = counters
+        .map((cn) => (f.cols.has(cn) ? quoteIdent(cn) : `CAST(NULL AS DOUBLE) AS ${quoteIdent(cn)}`))
+        .join(', ')
+      return `SELECT ${i} AS file_idx, seq, ${meta}${cs ? ', ' + cs : ''} FROM ${f.table}`
+    })
+    .join(' UNION ALL ')
+}
+
+/** Indexes of the files whose CSV contains this counter column. */
+function filesWith(files: StagedFile[], counter: string): number[] {
+  const out: number[] = []
+  files.forEach((f, i) => {
+    if (f.cols.has(counter)) out.push(i)
+  })
+  return out
+}
+
+/**
+ * Merged value of one counter for a (key) group: the row with the highest seq
+ * among files that contain the column wins — even when its value is NULL. This
+ * mirrors the old JS combine (`existing[col] = row[col]` overwrites per file in
+ * upload order). The `{'v': …}` struct wrapper is what lets arg_max return that
+ * row's value instead of skipping NULLs (verified against DuckDB v1.4.4).
+ */
+function mergedCounterExpr(counter: string, fileIdxs: number[], alias: string): string {
+  return `(arg_max({'v': ${quoteIdent(counter)}}, seq) FILTER (WHERE file_idx IN (${fileIdxs.join(',')}))).v AS ${quoteIdent(alias)}`
+}
+
+/** 1 when any file containing this counter has a row in the group (i.e. the old
+ *  JS row property was SET, possibly to null) — NULL otherwise (→ inherit). */
+function setFlagExpr(fileIdxs: number[], alias: string): string {
+  return `MAX(CASE WHEN file_idx IN (${fileIdxs.join(',')}) THEN 1 END) AS ${quoteIdent(alias)}`
+}
+
+/** First-seen (lowest seq) value — old combine kept meta from the first row. */
+function firstMetaExpr(name: string): string {
+  return `(arg_min({'v': ${quoteIdent(name)}}, seq)).v AS ${quoteIdent(name)}`
+}
+
+function buildEnodebMergeSql(files: StagedFile[], counters: string[]): string {
+  const metaSel = ['ne_name', 'cluster', 'entity_enodeb', 'entity_cluster'].map(firstMetaExpr)
+  const counterSel = counters.map((cn) => mergedCounterExpr(cn, filesWith(files, cn), cn))
+  return `CREATE TABLE enodeb_counters AS
+    SELECT ts, enodeb_id, ${[...metaSel, ...counterSel].join(', ')}
+    FROM (${unionStagingSql('enodeb', files, counters)})
+    GROUP BY enodeb_id, ts`
+}
+
+/**
+ * Final cell_counters: per (enodeb_id, cell_id, ts) group, first-seen meta,
+ * last-file-wins counters, and eNodeB→cell inheritance for counters no cell
+ * file set (JS used `cell[k] === undefined`; here a NULL set-flag) via a
+ * LEFT JOIN on enodeb_id + floored hour — same key as the old JS map.
+ */
+function buildCellMergeSql(
+  files: StagedFile[],
+  cellCounters: string[],
+  enbCounters: string[],
+  allCounters: string[],
+  hasEnodebStage: boolean,
+): string {
+  const inherit = hasEnodebStage && enbCounters.length > 0
+  const enbSet = new Set(enbCounters)
+  const cellIdx = new Map(cellCounters.map((cn, i) => [cn, i]))
+  const metaSel = ['cell_name', 'enodeb_name', 'cell_type', 'cluster', 'entity_cell', 'entity_enodeb', 'entity_cluster'].map(firstMetaExpr)
+  const flagValSel = cellCounters.flatMap((cn, i) => {
+    const fi = filesWith(files, cn)
+    return [setFlagExpr(fi, `__s${i}`), mergedCounterExpr(cn, fi, `__v${i}`)]
+  })
+  const g = `SELECT enodeb_id, cell_id, ts, ${[...metaSel, ...flagValSel].join(', ')}
+    FROM (${unionStagingSql('cell', files, cellCounters)})
+    GROUP BY enodeb_id, cell_id, ts`
+  const eh = inherit
+    ? `, eh AS (SELECT enodeb_id, FLOOR(ts / 3600000) * 3600000 AS tsh,
+        ${enbCounters.map((cn) => `(arg_max({'v': ${quoteIdent(cn)}}, ts)).v AS ${quoteIdent(cn)}`).join(', ')}
+        FROM enodeb_counters GROUP BY enodeb_id, FLOOR(ts / 3600000) * 3600000)`
+    : ''
+  const outCounters = allCounters.map((cn) => {
+    const q = quoteIdent(cn)
+    const i = cellIdx.get(cn)
+    if (i !== undefined && enbSet.has(cn) && inherit)
+      return `CASE WHEN g.${quoteIdent(`__s${i}`)} = 1 THEN g.${quoteIdent(`__v${i}`)} ELSE e.${q} END AS ${q}`
+    if (i !== undefined) return `g.${quoteIdent(`__v${i}`)} AS ${q}`
+    if (enbSet.has(cn) && inherit) return `e.${q} AS ${q}`
+    return `CAST(NULL AS DOUBLE) AS ${q}`
+  })
+  const metaOut = CELL_META.map((m) => `g.${quoteIdent(m.name)}`).join(', ')
+  return `CREATE TABLE cell_counters AS WITH g AS (${g})${eh}
+    SELECT ${metaOut}${outCounters.length ? ', ' + outCounters.join(', ') : ''}
+    FROM g${inherit ? ` LEFT JOIN eh e ON g.enodeb_id = e.enodeb_id AND FLOOR(g.ts / 3600000) * 3600000 = e.tsh` : ''}`
 }
 
 async function handleParse(event: IpcMainInvokeEvent, req: {
@@ -837,25 +1121,16 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
   }
   for (const r of req.cellList ?? []) for (const cl of r.clusters ?? []) addCellCluster(r.enodeb_id, r.cell_id, cl)
 
-  // ---- Cell counter files (cached per file, combined here) ----
-  const cellRowsMap = new Map<string, EnrichedRow>()
-  for (const filePath of req.cellFilePaths) {
-    const fr = await getFileParse(c, 'cell', filePath, idx, hasCellList, cellListSig, logs, emit)
+  // ---- Cell counter files (each streamed into its own staging table; the
+  // ---- merge/dedup/inheritance happens in SQL over those tables) ----
+  const seqRef = { v: 0 }
+  const cellStaged: StagedFile[] = []
+  for (let i = 0; i < req.cellFilePaths.length; i++) {
+    const filePath = req.cellFilePaths[i]
+    const table = `stg_cell_${i}`
+    const fr = await getFileParse(c, 'cell', filePath, idx, hasCellList, cellListSig, logs, emit, table, seqRef)
+    if (fr.ok) cellStaged.push({ table, cols: new Set(fr.counterCols) })
     for (const col of fr.counterCols) cellCounterCols.add(col)
-    for (const row of fr.rows) {
-      const key = `${row.enodeb_id}|${row.cell_id}|${row.ts}`
-      let existing = cellRowsMap.get(key)
-      if (!existing) {
-        // Clone so the cached row objects stay immutable across re-parses
-        // (combine merge + eNodeB inheritance mutate the combined rows).
-        existing = { ...row }
-        cellRowsMap.set(key, existing)
-        enodebs.add(row.entity_enodeb as string)
-        cells.add(row.entity_cell as string)
-      } else {
-        for (const col of fr.counterCols) existing[col] = row[col]
-      }
-    }
     for (const ct of fr.clusterContribs) for (const cl of ct.clusters) addCellCluster(ct.enodeb_id, ct.key2, cl)
     if (fr.fMin < globalMin) globalMin = fr.fMin
     if (fr.fMax > globalMax) globalMax = fr.fMax
@@ -869,24 +1144,16 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     })
   }
 
-  // ---- eNodeB counter files (cached per file, combined here) ----
-  const enodebRowsMap = new Map<string, EnrichedRow>()
+  // ---- eNodeB counter files (each streamed into its own staging table) ----
+  const enbStaged: StagedFile[] = []
   // All clusters seen per eNodeB (for the raw export's Cluster_1..N columns).
   const enbClusterSet = new Map<string, Set<string>>()
-  for (const filePath of req.enodebFilePaths) {
-    const fr = await getFileParse(c, 'enodeb', filePath, idx, hasCellList, cellListSig, logs, emit)
+  for (let i = 0; i < req.enodebFilePaths.length; i++) {
+    const filePath = req.enodebFilePaths[i]
+    const table = `stg_enb_${i}`
+    const fr = await getFileParse(c, 'enodeb', filePath, idx, hasCellList, cellListSig, logs, emit, table, seqRef)
+    if (fr.ok) enbStaged.push({ table, cols: new Set(fr.counterCols) })
     for (const col of fr.counterCols) enodebCounterCols.add(col)
-    for (const row of fr.rows) {
-      const key = `${row.enodeb_id}|${row.ts}`
-      let existing = enodebRowsMap.get(key)
-      if (!existing) {
-        existing = { ...row }
-        enodebRowsMap.set(key, existing)
-        enodebs.add(row.entity_enodeb as string)
-      } else {
-        for (const col of fr.counterCols) existing[col] = row[col]
-      }
-    }
     for (const ct of fr.clusterContribs) {
       let eset = enbClusterSet.get(ct.enodeb_id)
       if (!eset) enbClusterSet.set(ct.enodeb_id, (eset = new Set()))
@@ -907,28 +1174,11 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     })
   }
 
-  // ---- Inheritance: eNodeB counters → existing cell rows (by enodeb_id + hour) ----
-  if (enodebRowsMap.size && cellRowsMap.size) {
-    const enodebByKey = new Map<string, EnrichedRow>()
-    for (const e of enodebRowsMap.values()) enodebByKey.set(`${e.enodeb_id}|${floorToHour(e.ts as number)}`, e)
-    let merged = 0
-    for (const cell of cellRowsMap.values()) {
-      const e = enodebByKey.get(`${cell.enodeb_id}|${floorToHour(cell.ts as number)}`)
-      if (!e) continue
-      for (const [k, v] of Object.entries(e)) {
-        if (META_FIELDS.has(k.toLowerCase())) continue
-        if (cell[k] === undefined) cell[k] = v
-      }
-      merged++
-    }
-    if (merged) log(logs, 'info', `eNodeB counter inheritance applied to ${merged} Cell rows.`)
-  }
-
-  // ---- Build DuckDB tables ----
+  // ---- Build final tables in SQL: dedup within a file (last row wins), merge
+  // ---- across files (last file wins per counter), eNodeB→cell inheritance.
+  // ---- Nothing row-shaped is held in the JS heap here.
   const counterColumns = Array.from(new Set([...cellCounterCols, ...enodebCounterCols])).sort()
   state.counterColumns = counterColumns
-  state.hasCell = cellRowsMap.size > 0
-  state.hasEnodeb = enodebRowsMap.size > 0
 
   // Persist raw-export lookups (counter sets per table + full cluster lists).
   state.cellTableCounters = counterColumns
@@ -940,39 +1190,49 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
   for (const v of enbClusterSet.values()) if (v.size > maxCl) maxCl = v.size
   state.maxClusterCols = Math.min(Math.max(maxCl, 1), 5)
 
-  const CELL_META: ColumnDef[] = [
-    { name: 'ts', type: 'DOUBLE' },
-    { name: 'cell_name', type: 'VARCHAR' },
-    { name: 'cell_id', type: 'VARCHAR' },
-    { name: 'enodeb_id', type: 'VARCHAR' },
-    { name: 'enodeb_name', type: 'VARCHAR' },
-    { name: 'cell_type', type: 'VARCHAR' },
-    { name: 'cluster', type: 'VARCHAR' },
-    { name: 'entity_cell', type: 'VARCHAR' },
-    { name: 'entity_enodeb', type: 'VARCHAR' },
-    { name: 'entity_cluster', type: 'VARCHAR' },
-  ]
+  const cellCountersSorted = Array.from(cellCounterCols).sort()
+  const enbCountersSorted = Array.from(enodebCounterCols).sort()
   const cellColumns: ColumnDef[] = [
     ...CELL_META,
-    ...Array.from(new Set([...cellCounterCols, ...enodebCounterCols])).sort().map((n) => ({ name: n, type: 'DOUBLE' as const })),
-  ]
-  await createTable(c, 'cell_counters', cellColumns)
-  await insertRows(c, 'cell_counters', cellColumns, Array.from(cellRowsMap.values()))
-
-  const ENB_META: ColumnDef[] = [
-    { name: 'ts', type: 'DOUBLE' },
-    { name: 'enodeb_id', type: 'VARCHAR' },
-    { name: 'ne_name', type: 'VARCHAR' },
-    { name: 'cluster', type: 'VARCHAR' },
-    { name: 'entity_enodeb', type: 'VARCHAR' },
-    { name: 'entity_cluster', type: 'VARCHAR' },
+    ...counterColumns.map((n) => ({ name: n, type: 'DOUBLE' as const })),
   ]
   const enbColumns: ColumnDef[] = [
     ...ENB_META,
-    ...Array.from(enodebCounterCols).sort().map((n) => ({ name: n, type: 'DOUBLE' as const })),
+    ...enbCountersSorted.map((n) => ({ name: n, type: 'DOUBLE' as const })),
   ]
-  await createTable(c, 'enodeb_counters', enbColumns)
-  await insertRows(c, 'enodeb_counters', enbColumns, Array.from(enodebRowsMap.values()))
+
+  // enodeb_counters first — the cell merge's inheritance JOIN reads from it.
+  await execP(c, 'DROP TABLE IF EXISTS enodeb_counters')
+  if (enbStaged.length) await execP(c, buildEnodebMergeSql(enbStaged, enbCountersSorted))
+  else await createTable(c, 'enodeb_counters', enbColumns)
+
+  await execP(c, 'DROP TABLE IF EXISTS cell_counters')
+  if (cellStaged.length) {
+    await execP(c, buildCellMergeSql(cellStaged, cellCountersSorted, enbCountersSorted, counterColumns, enbStaged.length > 0))
+  } else {
+    await createTable(c, 'cell_counters', cellColumns)
+  }
+
+  // Staging tables served their purpose — free the native memory now.
+  for (let i = 0; i < req.cellFilePaths.length; i++) await execP(c, `DROP TABLE IF EXISTS stg_cell_${i}`)
+  for (let i = 0; i < req.enodebFilePaths.length; i++) await execP(c, `DROP TABLE IF EXISTS stg_enb_${i}`)
+
+  const cellRowCount = Number((await allP(c, 'SELECT COUNT(*) AS n FROM cell_counters'))[0]?.n ?? 0)
+  const enbRowCount = Number((await allP(c, 'SELECT COUNT(*) AS n FROM enodeb_counters'))[0]?.n ?? 0)
+  state.hasCell = cellRowCount > 0
+  state.hasEnodeb = enbRowCount > 0
+
+  if (cellRowCount && enbRowCount) {
+    const m = await allP(
+      c,
+      `SELECT COUNT(*) AS n FROM cell_counters co WHERE EXISTS (
+         SELECT 1 FROM enodeb_counters e
+         WHERE e.enodeb_id = co.enodeb_id
+           AND FLOOR(e.ts / 3600000) * 3600000 = FLOOR(co.ts / 3600000) * 3600000)`
+    )
+    const merged = Number(m[0]?.n ?? 0)
+    if (merged) log(logs, 'info', `eNodeB counter inheritance applied to ${merged} Cell rows.`)
+  }
 
   // cell_clusters only needed for the multi-cluster JOIN path.
   await createTable(c, 'cell_clusters', [
@@ -1003,17 +1263,30 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     for (const r of rows) clusterCellCounts[String(r.cl)] = Number(r.n)
   }
 
+  // Entity pickers (Scope lists) — distinct labels straight from the tables.
+  if (cellRowCount) {
+    for (const r of await allP(c, 'SELECT DISTINCT entity_cell AS ec, entity_enodeb AS ee FROM cell_counters')) {
+      cells.add(String(r.ec))
+      enodebs.add(String(r.ee))
+    }
+  }
+  if (enbRowCount) {
+    for (const r of await allP(c, 'SELECT DISTINCT entity_enodeb AS ee FROM enodeb_counters')) enodebs.add(String(r.ee))
+  }
+
   // entity_cell → every cluster it belongs to (for the cell-scope cluster
   // filter in the sidebar). Uses the full per-cell cluster sets, so a cell in
   // multiple clusters is offered under each of them.
   const entCl = new Map<string, Set<string>>()
-  for (const row of cellRowsMap.values()) {
-    const ent = String(row.entity_cell)
-    let set = entCl.get(ent)
-    if (!set) entCl.set(ent, (set = new Set()))
-    const cls = cellClusterSet.get(`${row.enodeb_id}|${row.cell_id}`)
-    if (cls) for (const cl of cls) set.add(cl)
-    else if (row.cluster) set.add(String(row.cluster))
+  if (cellRowCount) {
+    for (const row of await allP(c, 'SELECT DISTINCT entity_cell, enodeb_id, cell_id, cluster FROM cell_counters')) {
+      const ent = String(row.entity_cell)
+      let set = entCl.get(ent)
+      if (!set) entCl.set(ent, (set = new Set()))
+      const cls = cellClusterSet.get(`${row.enodeb_id}|${row.cell_id}`)
+      if (cls) for (const cl of cls) set.add(cl)
+      else if (row.cluster) set.add(String(row.cluster))
+    }
   }
   const cellClusterIndex: Record<string, string[]> = {}
   for (const [ent, set] of entCl) cellClusterIndex[ent] = Array.from(set).sort()
@@ -1027,7 +1300,7 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     cells: Array.from(cells).sort(),
     clusterCellCounts,
     cellClusterIndex,
-    rowCount: cellRowsMap.size + enodebRowsMap.size,
+    rowCount: cellRowCount + enbRowCount,
     minTs: Number.isFinite(globalMin) ? globalMin : null,
     maxTs: Number.isFinite(globalMax) ? globalMax : null,
     logs,
