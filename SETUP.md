@@ -42,8 +42,9 @@ DuckDB sudah ikut terkompilasi di dalam installer, jadi **tidak perlu** Node, Vi
 ## Skenario B — Jalankan dari Source Code  (developer)
 
 Diperlukan jika ingin `npm run dev`, mengubah kode, atau membuat installer di PC tersebut.
-DuckDB adalah **native Node.js addon** yang **harus dikompilasi** untuk ABI Electron 31 — inilah
-yang membutuhkan toolchain C++.
+DuckDB adalah **native Node.js addon** yang **harus dikompilasi** untuk ABI Electron yang dipakai
+project ini (saat ini **Electron 43**) — inilah yang membutuhkan toolchain C++. Setiap kali versi
+Electron dinaikkan, `npm run rebuild` wajib diulang.
 
 ### Prasyarat (wajib ada di PC)
 

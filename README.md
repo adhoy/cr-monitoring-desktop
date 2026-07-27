@@ -119,8 +119,9 @@ mac/linux targets) referenced by `electron-builder.yml`.
 ## Notes / differences from the web version
 
 - **In-memory DuckDB** (`:memory:`) — counter data is never persisted to disk.
-  Cell List and Formula KPI are still cached in the renderer via localforage
-  (IndexedDB).
+  Nothing else is persisted either: Cell List and Formula KPI are re-read from
+  their CSVs each session. (Earlier docs claimed a localforage/IndexedDB cache;
+  that was never actually wired up, and the dependency was removed in v1.10.0.)
 - **`autoQuoteFormula`** converts AlaSQL `[col]` → DuckDB `"col"` and quotes every
   recognised counter column (exact case + special chars survive).
 - The pure-JS fast-path aggregation engine (`formulaCompiler.ts`) is dropped —

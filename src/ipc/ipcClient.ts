@@ -11,6 +11,8 @@ import type {
   TimeWindow,
   Granularity,
   DailyMode,
+  FileDialogKind,
+  SaveDialogKind,
 } from '@/types'
 
 type ProgressFn = (progress: number, label: string) => void
@@ -169,21 +171,23 @@ class IpcClient {
     return window.electronAPI.appVersion()
   }
 
-  openFileDialog(options: {
-    title?: string
-    filters?: { name: string; extensions: string[] }[]
-    properties?: ('openFile' | 'multiSelections')[]
-  }): Promise<{ canceled: boolean; filePaths: string[] }> {
-    return window.electronAPI.openFileDialog(options)
+  /**
+   * Native open dialog for one of the app's fixed file roles. Title, filters and
+   * starting directory are decided by the main process — see the rationale in
+   * electron/main.ts; the renderer deliberately has no say in how the picker
+   * looks, because whatever the user picks becomes an authorised path.
+   */
+  openFileDialog(kind: FileDialogKind): Promise<{ canceled: boolean; filePaths: string[] }> {
+    return window.electronAPI.openFileDialog(kind)
   }
 
-  /** Native "save as" dialog → chosen target path (or canceled). */
-  openSaveDialog(options: {
-    title?: string
-    defaultPath?: string
-    filters?: { name: string; extensions: string[] }[]
-  }): Promise<{ canceled: boolean; filePath?: string }> {
-    return window.electronAPI.openSaveDialog(options)
+  /** Native "save as" dialog → chosen target path (or canceled). `suggestedName`
+   *  is a hint only: main reduces it to a bare `*.csv` basename. */
+  openSaveDialog(
+    kind: SaveDialogKind,
+    suggestedName?: string,
+  ): Promise<{ canceled: boolean; filePath?: string }> {
+    return window.electronAPI.openSaveDialog(kind, suggestedName)
   }
 
   /** Read a small config CSV (Cell List / Formula KPI) from a local path. */

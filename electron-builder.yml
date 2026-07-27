@@ -9,20 +9,56 @@ directories:
 files:
   - dist/**/*
   - dist-electron/**/*
+  # duckdb's npm package is ~5 GB on disk after a rebuild, almost all of it
+  # irrelevant at runtime. What IS needed is lib/ — `lib/duckdb.js` resolves the
+  # addon through node-pre-gyp's `module_path: "./lib/binding/"` (verified by
+  # loading the module under Electron 43). Everything below is dead weight:
+  #   build/**        — compile output: ~366 .obj files plus a 31 MB *duplicate*
+  #                     of the very binding already present in lib/binding/
+  #   node_modules/** — duckdb's own build toolchain (node-gyp → cacache → tar),
+  #                     the source of every `npm audit` finding in the production
+  #                     tree; never required at runtime
+  #   src/**          — the bundled DuckDB C++ sources
+  - '!node_modules/duckdb/build/**'
+  - '!node_modules/duckdb/node_modules/**'
+  - '!node_modules/duckdb/src/**'
+  - '!node_modules/duckdb/test/**'
 
-# duckdb is a native addon; ship the unpacked binary so it can be required.
+# duckdb is a native addon: the .node cannot be require()d from inside an asar
+# archive, so the binding directory ships unpacked. This path is what node-pre-gyp
+# actually resolves — confirmed against a real rebuild, not assumed.
 asarUnpack:
-  - node_modules/duckdb/**/*
+  - node_modules/duckdb/lib/binding/**/*
 
 win:
   target:
     - target: nsis
       arch: [x64]
   icon: public/icon.ico
+  # Code signing. electron-builder picks the certificate up from the environment
+  # so no secret is ever committed:
+  #   $env:CSC_LINK     = "C:\path\to\cert.pfx"   (or a base64 data: URI)
+  #   $env:CSC_KEY_PASSWORD = "…"
+  # Without those set the build still succeeds but produces an UNSIGNED
+  # installer — see SECURITY.md before distributing one.
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
+    # Timestamping keeps signatures valid after the certificate expires.
+    rfc3161TimeStampServer: http://timestamp.digicert.com
 
 nsis:
   oneClick: false
-  allowToChangeInstallationDirectory: true
+  # Install per-machine (Program Files) rather than the default per-user
+  # %LOCALAPPDATA%\Programs. A per-user install directory is writable by any
+  # process running as that user, so ordinary malware could overwrite app.asar or
+  # the unpacked duckdb .node — both loaded at every launch — and gain persistence
+  # wearing this app's identity. Program Files requires an admin token to write.
+  perMachine: true
+  allowElevation: true
+  # With a per-machine install, letting the user redirect the target to a
+  # user-writable folder would reintroduce exactly the problem above.
+  allowToChangeInstallationDirectory: false
   installerIcon: public/icon.ico
   uninstallerIcon: public/icon.ico
   shortcutName: KPI Monitor

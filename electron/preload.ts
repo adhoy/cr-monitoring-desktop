@@ -59,10 +59,13 @@ interface ExportRawReq {
 
 contextBridge.exposeInMainWorld('electronAPI', {
   appVersion: () => ipcRenderer.invoke('app:getVersion'),
-  openFileDialog: (options: Electron.OpenDialogOptions) =>
-    ipcRenderer.invoke('kpi:openFileDialog', options),
-  openSaveDialog: (options: Electron.SaveDialogOptions) =>
-    ipcRenderer.invoke('kpi:openSaveDialog', options),
+  // Dialogs are addressed by `kind` only — titles, filters and the starting
+  // directory live in the main process, so the renderer cannot dress up a picker
+  // to trick the user into authorising a sensitive path (see main.ts).
+  openFileDialog: (kind: 'counter' | 'cellList' | 'formula') =>
+    ipcRenderer.invoke('kpi:openFileDialog', kind),
+  openSaveDialog: (kind: 'rawExport' | 'chartExport', suggestedName?: string) =>
+    ipcRenderer.invoke('kpi:openSaveDialog', kind, suggestedName),
   readTextFile: (filePath: string) => ipcRenderer.invoke('kpi:readTextFile', filePath),
   writeTempFile: (name: string, content: string) =>
     ipcRenderer.invoke('kpi:writeTempFile', name, content),

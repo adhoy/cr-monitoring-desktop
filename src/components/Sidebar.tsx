@@ -4,15 +4,11 @@ import { useAppStore } from "@/store/useAppStore";
 import { getIpcClient } from "@/ipc/ipcClient";
 import { kpiMissingMap } from "@/utils/kpiCoverage";
 import { AGG_OPS } from "@/utils/configFiles";
-import type { AggOp, DailyMode, Granularity, KpiFormula, ScopeFilter } from "@/types";
+import type { AggOp, DailyMode, FileDialogKind, Granularity, KpiFormula, ScopeFilter } from "@/types";
 
-/** Open the native CSV file dialog and return chosen paths (or []). */
-async function pickCsvPaths(title: string, multi: boolean): Promise<string[]> {
-  const res = await getIpcClient().openFileDialog({
-    title,
-    filters: [{ name: "CSV Files", extensions: ["csv"] }],
-    properties: multi ? ["openFile", "multiSelections"] : ["openFile"],
-  });
+/** Open the native CSV file dialog for one file role and return chosen paths (or []). */
+async function pickCsvPaths(kind: FileDialogKind): Promise<string[]> {
+  const res = await getIpcClient().openFileDialog(kind);
   return res.canceled ? [] : res.filePaths;
 }
 
@@ -963,7 +959,7 @@ export function Sidebar() {
               label="Cell KPI CSV"
               files={s.files.cell}
               onAdd={async () => {
-                for (const fp of await pickCsvPaths("Select Cell counter CSV files", true)) s.addCounterFilePath("cell", baseName(fp), fp);
+                for (const fp of await pickCsvPaths("counter")) s.addCounterFilePath("cell", baseName(fp), fp);
               }}
               onRemove={(i) => s.removeCounterFile("cell", i)}
             />
@@ -971,7 +967,7 @@ export function Sidebar() {
               label="eNodeB KPI CSV"
               files={s.files.enodeb}
               onAdd={async () => {
-                for (const fp of await pickCsvPaths("Select eNodeB counter CSV files", true)) s.addCounterFilePath("enodeb", baseName(fp), fp);
+                for (const fp of await pickCsvPaths("counter")) s.addCounterFilePath("enodeb", baseName(fp), fp);
               }}
               onRemove={(i) => s.removeCounterFile("enodeb", i)}
             />
@@ -979,7 +975,7 @@ export function Sidebar() {
               label="Cell List CSV (optional)"
               fileInfo={s.files.cellList}
               onPick={async () => {
-                const [fp] = await pickCsvPaths("Select Cell List CSV file", false);
+                const [fp] = await pickCsvPaths("cellList");
                 if (fp) await s.loadConfigFile("cellList", baseName(fp), fp);
               }}
               onRemove={() => s.removeConfigFile("cellList")}
@@ -988,7 +984,7 @@ export function Sidebar() {
               label="Formula KPI CSV (optional)"
               fileInfo={s.files.formula}
               onPick={async () => {
-                const [fp] = await pickCsvPaths("Select KPI Formula CSV file", false);
+                const [fp] = await pickCsvPaths("formula");
                 if (fp) await s.loadConfigFile("formula", baseName(fp), fp);
               }}
               onRemove={() => s.removeConfigFile("formula")}
