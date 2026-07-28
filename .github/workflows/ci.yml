@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Only the newest run per branch matters; cancel superseded ones.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, test, build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is the primary distribution target, and the security boundary
+        # leans on `path`, whose behaviour differs by platform — `path.basename`
+        # treats `\` as a separator only on Windows. The first CI run caught
+        # exactly that discrepancy, so both platforms are worth the minutes. If
+        # runner cost becomes an issue, keep windows-latest: it is the one users
+        # actually install on.
+        os: [ubuntu-latest, windows-latest]
+
+    # bash on both platforms, so the shell steps below need no per-OS variant.
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # `npm ci` runs the `postinstall` patch-package step, which only APPLIES
+      # patches — it does not compile anything, so no C++ toolchain is needed here.
+      #
+      # Deliberately absent: `npm run rebuild`. Compiling the DuckDB native addon
+      # needs ~9 GB of RAM for the LTCG link step and ~50 minutes of CPU (see
+      # CLAUDE.md §33.1); a standard GitHub runner has 4 cores and 16 GB and would
+      # either time out or thrash. That is precisely why the security-critical
+      # logic lives in `electron/security.ts` as pure functions: the boundary can
+      # be verified on every PR without DuckDB present.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck renderer
+        run: npx tsc -p tsconfig.json --noEmit
+
+      - name: Typecheck main process
+        run: npx tsc -p tsconfig.electron.json --noEmit
+
+      - name: Unit tests
+        run: npm test
+
+      # Catches a broken import or a renderer asset that fails to resolve —
+      # neither typecheck nor unit tests would notice. `duckdb` is external to the
+      # main-process bundle, so this succeeds without the native binding.
+      - name: Build renderer + main bundles
+        run: npx vite build
+
+      # The app must stay self-contained: no remote fonts, scripts or styles. A
+      # reintroduced CDN link would be a per-launch callout to a third party from
+      # a renderer that holds the preload IPC bridge (CLAUDE.md §33.4).
+      - name: Assert no remote assets in the bundle
+        run: |
+          if grep -rlE "https?://(fonts\.(googleapis|gstatic)\.com|cdn\.)" dist/; then
+            echo "::error::Remote asset reference found in dist/ — assets must be bundled locally."
+            exit 1
+          fi
+          echo "OK: no remote asset references."
+
+      # The Content-Security-Policy meta tag is what actually applies the policy
+      # for a file:// document; losing it would silently leave production with no
+      # CSP at all (CLAUDE.md §33.5).
+      - name: Assert CSP meta tag survived the build
+        run: |
+          if ! grep -q 'http-equiv="Content-Security-Policy"' dist/index.html; then
+            echo "::error::CSP meta tag missing from dist/index.html."
+            exit 1
+          fi
+          echo "OK: CSP meta tag present."

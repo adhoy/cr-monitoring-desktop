@@ -31,6 +31,18 @@ Three sinks were hardened against that (§29, §31, §33 in `CLAUDE.md`):
 `fs` without going through `quoteIdent` / `assertAuthorizedPath`.** Those three
 functions are the entire boundary.
 
+All of them now live in one place — `electron/security.ts` — and are covered by
+`electron/security.test.ts` and `electron/pathGuard.test.ts`, which are written as
+a record of the threat model: each block names the attack it prevents. CI runs
+them on every pull request. Two rules follow:
+
+- **Keep `electron/security.ts` pure.** No `electron` import, no I/O. That is what
+  lets CI verify the boundary without compiling DuckDB (which needs ~9 GB of RAM —
+  see §2.4), and therefore what keeps the checks running on every change.
+- **`csvEsc` is duplicated on purpose** in `electron/security.ts` and
+  `src/utils/csvExport.ts`, because the main process cannot import from `src/`.
+  Change one, change both, and update both test files.
+
 ### Residual risk that cannot be allowlisted
 
 A malicious CSV is still handed to DuckDB's **native** CSV parser, and

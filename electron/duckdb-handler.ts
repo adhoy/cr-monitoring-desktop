@@ -6,6 +6,17 @@ import path from 'path'
 // connection/rows are handled as `any` here. All SQL is built in this file.
 import Database from 'duckdb'
 import { assertAuthorizedPath } from './pathGuard'
+import {
+  sqlStr,
+  quoteIdent,
+  autoQuoteFormula,
+  isSafeQuotedFormula,
+  finiteNum,
+  safeWin,
+  safeScope,
+  csvEsc,
+  type ScopeFilter,
+} from './security'
 
 /* ------------------------------------------------------------------ */
 /* DuckDB connection + promise wrappers                                */
@@ -309,91 +320,9 @@ const META_FIELDS = new Set([
   'ts', 'cell_name', 'cell_id', 'enodeb_id', 'enodeb_name', 'ne_name', 'cell_type', 'cluster', 'entity_cell', 'entity_enodeb', 'entity_cluster',
 ])
 
-function sqlStr(v: string): string {
-  return `'${v.replace(/'/g, "''")}'`
-}
-
-/**
- * Quote a SQL identifier (column / table name), doubling any embedded `"` so a
- * crafted CSV header can never break out of the quotes and inject SQL. Column
- * names flow here straight from an untrusted counter CSV header, so this is the
- * identifier-side counterpart to the `isSafeQuotedFormula` allowlist that guards
- * the `SQL Formula` column (§29). Without the doubling, a header such as
- * `x" DOUBLE); COPY (SELECT …) TO 'file'; --` would escape `CREATE TABLE (… )`.
- */
-function quoteIdent(name: string): string {
-  return `"${String(name).replace(/"/g, '""')}"`
-}
-
-/**
- * Convert a user formula to DuckDB-safe SQL: AlaSQL `[col]` → `"col"`, then quote
- * every recognised counter column (longest first) so exact case and special
- * characters (spaces, dots, parens) survive. Columns already double-quoted are
- * left alone.
- *
- * A final fallback quotes any remaining bare *dotted* identifier (plus an
- * optional trailing " (unit)" suffix) that the known-column pass missed — e.g.
- * a counter the formula references by a name not in `counterColumns` (a file
- * that wasn't loaded, or a slight naming mismatch). Without this DuckDB throws
- * `Parser Error: syntax error` on the dots. It tokenises so already-quoted
- * "..." spans are left whole (never re-entered — names may contain `-`, as in
- * `L.E-RAB...`), and SQL function names have no dot so calls like `sum(...)` /
- * `nullif(...)` are untouched.
- */
-function autoQuoteFormula(formula: string, counterColumns: string[]): string {
-  let out = formula.replace(/\[([^\]]+)\]/g, '"$1"')
-  const sorted = [...counterColumns].sort((a, b) => b.length - a.length)
-  for (const col of sorted) {
-    if (!out.includes(col)) continue
-    const escaped = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const re = new RegExp(`(?<!")${escaped}(?!")`, 'g')
-    out = out.replace(re, `"${col}"`)
-  }
-  out = out.replace(
-    /"[^"]*"|[A-Za-z_][\w-]*(?:\.[\w-]+)+(?:\s+\([^)]*\))?/g,
-    (m) => (m.startsWith('"') ? m : `"${m}"`),
-  )
-  return out
-}
-
-/**
- * Functions a KPI formula may call. Only basic aggregation + a few pure scalar
- * helpers are allowed — deliberately NOT DuckDB's file/network table functions
- * (read_csv, read_text, read_blob, …) which a malicious Formula CSV could use to
- * read local files or reach the network. Names are matched case-insensitively.
- */
-const ALLOWED_FUNCS = new Set([
-  'SUM', 'AVG', 'MIN', 'MAX', 'COUNT', 'NULLIF', 'COALESCE', 'ABS', 'ROUND', 'GREATEST', 'LEAST',
-])
-
-/**
- * Validate an ALREADY auto-quoted formula. `autoQuoteFormula` wraps every column
- * name in "…", so after stripping quoted spans the only bare identifiers that can
- * remain are function names — each must be in `ALLOWED_FUNCS`. Everything else
- * (subqueries, statement separators `;`, file/network table functions, unknown
- * identifiers referencing missing counters) is rejected. The leftover punctuation
- * must be arithmetic/grouping only. This is what stops SQL injection through the
- * `SQL Formula` column of a user-supplied Formula CSV.
- */
-function isSafeQuotedFormula(quoted: string): boolean {
-  if (quoted.includes(';')) return false
-  const stripped = quoted.replace(/"[^"]*"/g, ' ')
-  const idents = stripped.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []
-  for (const id of idents) if (!ALLOWED_FUNCS.has(id.toUpperCase())) return false
-  // Remaining characters (after removing identifiers) must be numbers, decimal
-  // points, arithmetic operators, grouping parens/commas or whitespace only.
-  const rest = stripped.replace(/[A-Za-z_][A-Za-z0-9_]*/g, ' ')
-  if (!/^[\s0-9.+\-*/(),]*$/.test(rest)) return false
-  // Parentheses must balance — a malformed formula (e.g. one truncated by a CSV
-  // editor) would otherwise inject a Parser Error that fails the whole query
-  // instead of degrading to a NULL column.
-  let depth = 0
-  for (const ch of stripped) {
-    if (ch === '(') depth++
-    else if (ch === ')' && --depth < 0) return false
-  }
-  return depth === 0
-}
+// Formula/identifier/CSV sanitising and IPC input validation live in
+// `security.ts` — see the header there for why the boundary is kept in one
+// testable module rather than inline here.
 
 /* ------------------------------------------------------------------ */
 /* Cell List index (cluster lookup)                                    */
@@ -1311,7 +1240,6 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
 /* Query context (mirrors buildCtx in the web worker)                  */
 /* ------------------------------------------------------------------ */
 
-type ScopeFilter = 'all' | 'cluster' | 'enodeb' | 'cell'
 interface QueryCtx {
   from: string
   tsCol: string
@@ -1393,25 +1321,6 @@ function blockedKpiNames(kpis: KpiFormula[]): string[] {
     }
   }
   return out
-}
-
-/* ------------------------------------------------------------------ */
-/* IPC input validation (types are not enforced across the IPC bridge) */
-/* ------------------------------------------------------------------ */
-
-/** Coerce an IPC value to a finite number, or throw — never let it reach raw SQL. */
-function finiteNum(v: unknown, label: string): number {
-  const n = typeof v === 'number' ? v : Number(v)
-  if (!Number.isFinite(n)) throw new Error(`Invalid numeric value for ${label}`)
-  return n
-}
-/** Validate a {startTs,endTs} window from IPC (both interpolated into SQL). */
-function safeWin(win: { startTs: number; endTs: number } | undefined, label: string): { startTs: number; endTs: number } {
-  return { startTs: finiteNum(win?.startTs, `${label}.startTs`), endTs: finiteNum(win?.endTs, `${label}.endTs`) }
-}
-const SCOPE_VALUES = new Set<ScopeFilter>(['all', 'cluster', 'enodeb', 'cell'])
-function safeScope(s: unknown): ScopeFilter {
-  return SCOPE_VALUES.has(s as ScopeFilter) ? (s as ScopeFilter) : 'all'
 }
 
 /** Aggregate every KPI by scope entity for one window → Map<kpiId, Map<entity,val>>. */
@@ -1814,17 +1723,6 @@ async function handleChartDayCompare(_event: IpcMainInvokeEvent, req: {
 /* ------------------------------------------------------------------ */
 /* Handler: kpi:exportRaw                                              */
 /* ------------------------------------------------------------------ */
-
-/** Quote a CSV field if it contains a delimiter, quote, or newline. */
-function csvEsc(v: unknown): string {
-  let s = v == null ? '' : String(v)
-  // Neutralise spreadsheet formula injection: a leading = + - @ (or tab/CR) makes
-  // Excel/Sheets evaluate the cell, and cell/eNodeB/cluster names come straight
-  // from the CSV (attacker-influenced). Prefix a ' so it renders as text — but
-  // leave genuine numbers (e.g. a negative counter value) untouched.
-  if (/^[=+\-@\t\r]/.test(s) && !Number.isFinite(Number(s))) s = "'" + s
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
-}
 
 /** Render an epoch-ms instant as a date-only `M/D/YYYY` in the machine's local
  *  timezone. The time-of-day is carried separately by the export's `Hour`
