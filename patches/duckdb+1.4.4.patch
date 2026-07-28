@@ -1,3 +1,17 @@
+diff --git a/node_modules/duckdb/binding.gyp b/node_modules/duckdb/binding.gyp
+index a86288a..d94ba22 100644
+--- a/node_modules/duckdb/binding.gyp
++++ b/node_modules/duckdb/binding.gyp
+@@ -466,7 +466,8 @@
+                     "ExceptionHandling": 1, 
+                     "AdditionalOptions": [
+                         "/bigobj",
+-                        "/GR"
++                        "/GR",
++                        "/std:c++17"
+                     ]
+                 }
+             }, 
 diff --git a/node_modules/duckdb/src/duckdb/third_party/fmt/include/fmt/format.h b/node_modules/duckdb/src/duckdb/third_party/fmt/include/fmt/format.h
 index 4c51630..0bfb04f 100644
 --- a/node_modules/duckdb/src/duckdb/third_party/fmt/include/fmt/format.h

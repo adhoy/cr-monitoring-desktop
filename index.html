@@ -4,13 +4,22 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KPI Hourly Monitoring</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500;600;700&display=swap"
-      rel="stylesheet"
+    <!--
+      Content-Security-Policy is declared here as well as via onHeadersReceived in
+      main.ts. The header hook is not a reliable carrier for `file://` documents
+      (the packaged app loads over file://), so this meta tag is what guarantees
+      the policy actually applies in production. Everything the app needs is now
+      local — fonts are bundled via @fontsource — so the policy is a plain
+      `'self'` lockdown with no remote origins at all. `connect-src 'self'` means
+      a compromised renderer has no outbound channel to exfiltrate data over.
+      'unsafe-inline' for styles is required by the inline `style={{…}}` props
+      used throughout the React components; scripts have no such exemption.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
     />
+    <title>KPI Hourly Monitoring</title>
   </head>
   <body>
     <div id="root"></div>

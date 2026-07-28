@@ -17,7 +17,7 @@ export default defineConfig({
             rollupOptions: {
               // `duckdb` is a native addon — keep it external so it is required
               // from node_modules at runtime instead of being bundled.
-              external: ['duckdb', 'electron-store'],
+              external: ['duckdb'],
             },
           },
         },

@@ -3,6 +3,7 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import v8 from 'v8'
+import { pathToFileURL } from 'url'
 import { registerDuckDBHandlers } from './duckdb-handler'
 import { authorizePath, assertAuthorizedPath } from './pathGuard'
 
@@ -16,6 +17,11 @@ const heapMb = Math.min(16384, Math.max(4096, Math.floor(os.totalmem() / (1024 *
 v8.setFlagsFromString(`--max-old-space-size=${heapMb}`)
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
+
+/** The one document the packaged app is ever allowed to display. */
+function appIndexUrl(): string {
+  return pathToFileURL(path.join(__dirname, '../dist/index.html')).href
+}
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -35,11 +41,17 @@ function createWindow() {
   win.once('ready-to-show', () => win.show())
 
   // Hardening: the renderer only ever shows local app content. Deny popups and
-  // block navigation away from the app origin, so an injected link/script cannot
-  // load a remote page that would have access to the powerful preload IPC.
+  // pin navigation to the single app document, so an injected link/script cannot
+  // load another page that would have access to the powerful preload IPC.
+  //
+  // This used to allow ANY `file://` URL in production, which let a renderer
+  // navigate to an arbitrary local file — and if that file were HTML (e.g. one
+  // an attacker had already dropped on disk), it would load with the preload
+  // bridge attached, promoting a renderer bug into filesystem access. The
+  // allowlist is now exactly one URL.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (e, url) => {
-    const allowed = isDev ? url.startsWith('http://localhost:5173') : url.startsWith('file://')
+    const allowed = isDev ? url.startsWith('http://localhost:5173') : url === appIndexUrl()
     if (!allowed) e.preventDefault()
   })
 
@@ -55,18 +67,77 @@ function createWindow() {
 // hardcoding — single source of truth.
 ipcMain.handle('app:getVersion', () => app.getVersion())
 
+/*
+ * Native dialogs are described entirely here, in the main process. The renderer
+ * picks one of a fixed set of `kind`s and may suggest a file *name* — it can no
+ * longer supply raw Electron dialog options.
+ *
+ * Why: a dialog authorises whatever path comes back (see pathGuard), so whoever
+ * controls the dialog's appearance partly controls what the user authorises. The
+ * old code forwarded the renderer's `options` object straight to Electron, so a
+ * compromised renderer could open a picker titled "Select Cell List" whose
+ * `defaultPath` was already sitting in `C:\Users\…\.ssh` — one careless OK and
+ * that private key became readable through kpi:readTextFile. Fixing the title,
+ * the filters and the starting directory in main removes that lever; the user
+ * always sees a dialog that matches what the app legitimately does.
+ */
+const CSV_FILTERS = [
+  { name: 'CSV Files', extensions: ['csv'] },
+  { name: 'All Files', extensions: ['*'] },
+]
+
+// Maps, not object literals: `kind` arrives across the IPC bridge untyped, and a
+// plain-object lookup would happily resolve inherited keys — `OPEN_DIALOGS
+// ['constructor']` is truthy and would sail past an existence check. A Map only
+// ever answers for keys actually put in it.
+type OpenKind = 'counter' | 'cellList' | 'formula'
+const OPEN_DIALOGS = new Map<OpenKind, Electron.OpenDialogOptions>([
+  [
+    'counter',
+    { title: 'Select Counter CSV', filters: CSV_FILTERS, properties: ['openFile', 'multiSelections'] },
+  ],
+  ['cellList', { title: 'Select Cell List CSV', filters: CSV_FILTERS, properties: ['openFile'] }],
+  ['formula', { title: 'Select KPI Formula CSV', filters: CSV_FILTERS, properties: ['openFile'] }],
+])
+
+type SaveKind = 'rawExport' | 'chartExport'
+const SAVE_DIALOG_TITLES = new Map<SaveKind, string>([
+  ['rawExport', 'Save Raw Data CSV'],
+  ['chartExport', 'Export Chart CSV'],
+])
+
+/**
+ * Reduce a renderer-suggested file name to a bare, safe `*.csv` basename. Only
+ * the name is honoured — never a directory — so the dialog always opens in the
+ * OS default location rather than one the renderer chose.
+ */
+function safeCsvName(suggested: unknown, fallback: string): string {
+  const base = path.basename(String(suggested ?? '')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+  const trimmed = base.replace(/^[.\s]+/, '').trim()
+  if (!trimmed) return fallback
+  return trimmed.toLowerCase().endsWith('.csv') ? trimmed : `${trimmed}.csv`
+}
+
 // IPC: native file picker. Chosen paths are authorised so they can later be read
 // back via kpi:readTextFile (config CSVs) or parsed by DuckDB.
-ipcMain.handle('kpi:openFileDialog', async (_event, options: Electron.OpenDialogOptions) => {
-  const result = await dialog.showOpenDialog(options)
+ipcMain.handle('kpi:openFileDialog', async (_event, kind: OpenKind) => {
+  const spec = OPEN_DIALOGS.get(kind)
+  if (!spec) throw new Error(`Unknown file dialog kind: ${String(kind)}`)
+  const result = await dialog.showOpenDialog(spec)
   if (!result.canceled) result.filePaths.forEach(authorizePath)
   return result
 })
 
-// IPC: native "save as" picker (raw-data export target path). The chosen path is
-// authorised so kpi:writeTextFile / kpi:exportRaw may write to it.
-ipcMain.handle('kpi:openSaveDialog', async (_event, options: Electron.SaveDialogOptions) => {
-  const result = await dialog.showSaveDialog(options)
+// IPC: native "save as" picker (raw-data / chart export target). The chosen path
+// is authorised so kpi:writeTextFile / kpi:exportRaw may write to it.
+ipcMain.handle('kpi:openSaveDialog', async (_event, kind: SaveKind, suggestedName: unknown) => {
+  const title = SAVE_DIALOG_TITLES.get(kind)
+  if (!title) throw new Error(`Unknown save dialog kind: ${String(kind)}`)
+  const result = await dialog.showSaveDialog({
+    title,
+    defaultPath: safeCsvName(suggestedName, 'export.csv'),
+    filters: CSV_FILTERS,
+  })
   if (!result.canceled && result.filePath) authorizePath(result.filePath)
   return result
 })
@@ -85,9 +156,12 @@ ipcMain.handle('kpi:writeTempFile', async (_event, name: string, content: string
   const dir = path.join(os.tmpdir(), 'kpi-monitor')
   await fs.promises.mkdir(dir, { recursive: true })
   // Strip any directory components so `name` cannot traverse out of the temp dir
-  // (e.g. "../../evil.exe"). Only a plain file name is used.
-  const safeName = path.basename(name)
-  if (!safeName || safeName === '.' || safeName === '..') throw new Error('Invalid temp file name')
+  // (e.g. "../../evil.exe"), then constrain it to a plain `*.csv` name. The only
+  // caller is the demo-data flow, which feeds the result to DuckDB's CSV reader;
+  // without the extension guard this endpoint would let a compromised renderer
+  // drop arbitrary bytes under any name (say `.bat` or `.dll`) into the temp
+  // directory — a convenient staging spot for a second-stage payload.
+  const safeName = safeCsvName(name, 'demo.csv')
   const filePath = path.join(dir, safeName)
   await fs.promises.writeFile(filePath, content, 'utf-8')
   // The demo pipeline feeds this temp path straight back into kpi:parse, so
@@ -107,9 +181,14 @@ ipcMain.handle('kpi:writeTextFile', async (_event, filePath: string, content: st
 })
 
 app.whenReady().then(() => {
-  // Content-Security-Policy for the packaged app (loaded over file://). Dev is
-  // left untouched so Vite HMR keeps working. Scripts/styles are all local and
-  // bundled; only Google Fonts are fetched cross-origin (style + font).
+  // Content-Security-Policy for the packaged app. This mirrors the <meta> CSP in
+  // index.html, which is the authoritative one: onHeadersReceived is not a
+  // dependable carrier for `file://` documents, so the header alone could leave
+  // production with no policy at all. Keeping both means the policy holds however
+  // the document is served. Dev is left untouched so Vite HMR keeps working.
+  //
+  // Every asset is local now (fonts are bundled via @fontsource), so there are no
+  // remote origins in the policy at all.
   if (!isDev) {
     session.defaultSession.webRequest.onHeadersReceived((details, cb) => {
       cb({
@@ -118,10 +197,14 @@ app.whenReady().then(() => {
           'Content-Security-Policy': [
             "default-src 'self'; " +
               "script-src 'self'; " +
-              "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
-              "font-src 'self' https://fonts.gstatic.com; " +
+              "style-src 'self' 'unsafe-inline'; " +
+              "font-src 'self'; " +
               "img-src 'self' data:; " +
-              "connect-src 'self'",
+              "connect-src 'self'; " +
+              "object-src 'none'; " +
+              "base-uri 'none'; " +
+              "form-action 'none'; " +
+              "frame-src 'none'",
           ],
         },
       })

@@ -1,6 +1,6 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.9.0
-**Last Updated**: 2026-07-14
+**Version**: 1.10.0
+**Last Updated**: 2026-07-27
 **Parent Project**: `cr-monitoring-web` (browser version)
 
 ---
@@ -30,7 +30,7 @@ UI React/Zustand/Recharts diport hampir verbatim; perubahan hanya pada lapisan k
 | Fast-path JS engine | `formulaCompiler.ts` | **Tidak ada** — DuckDB sudah cukup cepat |
 | Formula quoting | `autoBracketFormula` `[ ]` AlaSQL | `autoQuoteFormula` `" "` DuckDB |
 | Persistensi data counter | Tidak ada (in-memory) | **Tidak ada** (in-memory `:memory:`) |
-| Persistensi config | `localforage` (IndexedDB) | `localforage` (IndexedDB — sama) |
+| Persistensi config | `localforage` (IndexedDB) | **Tidak ada** — config CSV dibaca ulang tiap sesi (v1.10.0: `localforage` & `electron-store` ternyata tak pernah di-import, dihapus dari dependency, §33) |
 | Alur Generate | Single phase | **Two-phase**: Generate → Calculate |
 
 ---
@@ -65,8 +65,8 @@ appState = "results"                         └─ PERF_TIMING event
 | Channel | Direction | Handler | Keterangan |
 |---------|-----------|---------|------------|
 | `app:getVersion` | renderer→main | `main.ts` | `app.getVersion()` — versi dari `package.json` (ditampilkan di modal Design System, no hardcode) |
-| `kpi:openFileDialog` | renderer→main | `main.ts` | Electron `dialog.showOpenDialog` |
-| `kpi:openSaveDialog` | renderer→main | `main.ts` | Electron `dialog.showSaveDialog` (target Export Raw, §27) |
+| `kpi:openFileDialog` | renderer→main | `main.ts` | Electron `dialog.showOpenDialog`; payload = **`kind`** (`counter`/`cellList`/`formula`), opsi dialog ditentukan main (§33) |
+| `kpi:openSaveDialog` | renderer→main | `main.ts` | Electron `dialog.showSaveDialog`; payload = **`kind`** (`rawExport`/`chartExport`) + `suggestedName` (di-sanitize jadi basename `*.csv`) (§33) |
 | `kpi:readTextFile` | renderer→main | `main.ts` | Baca teks dari path (config CSV) |
 | `kpi:writeTempFile` | renderer→main | `main.ts` | Tulis string ke file temp (demo) |
 | `kpi:writeTextFile` | renderer→main | `main.ts` | Tulis teks ke path pilihan user (export CSV per-chart) |
@@ -145,7 +145,9 @@ cr-monitoring-desktop/
 
 ### Prerequisite: C++ Toolchain (untuk build DuckDB native addon)
 
-`duckdb` adalah native Node.js addon yang harus dikompilasi untuk ABI Electron 31.
+`duckdb` adalah native Node.js addon yang harus dikompilasi untuk ABI Electron yang sedang dipakai
+(v1.10.0: **Electron 43**). Setiap kali versi Electron dinaikkan, `npm run rebuild` **wajib**
+dijalankan ulang — ABI berubah dan app gagal start tanpa itu.
 
 **Windows:**
 1. Install **Visual Studio Build Tools** dengan workload **"Desktop development with C++"**
@@ -479,8 +481,8 @@ Methods:
 - `ipc.chartTimeline(params)` → `{ timelineData }`
 - `ipc.chartDayCompare(params)` → `{ dayCompareData }`
 - `ipc.exportRaw(params, onProgress?)` → `ExportRawResult` *(v1.6.0, §27)*
-- `ipc.openFileDialog(options)` → `{ canceled, filePaths }`
-- `ipc.openSaveDialog(options)` → `{ canceled, filePath? }` *(v1.6.0)*
+- `ipc.openFileDialog(kind)` → `{ canceled, filePaths }` — `kind: 'counter' | 'cellList' | 'formula'` *(v1.10.0, §33)*
+- `ipc.openSaveDialog(kind, suggestedName?)` → `{ canceled, filePath? }` — `kind: 'rawExport' | 'chartExport'` *(v1.10.0, §33)*
 - `ipc.readTextFile(filePath)` → `string`
 - `ipc.writeTempFile(name, content)` → `string` (path)
 - `ipc.writeTextFile(filePath, content)` → `string` (path) *(v1.6.0, export CSV per-chart)*
@@ -570,13 +572,13 @@ Sebelum build, siapkan:
 
 | Layer | Library | Alasan |
 |-------|---------|--------|
-| Desktop framework | Electron 31 | Wrap React/Vite sebagai desktop app |
+| Desktop framework | Electron 43 | Wrap React/Vite sebagai desktop app (v1.10.0: naik dari 31 yang sudah EOL, §33) |
 | SQL Engine | DuckDB (native Node) | Columnar, vectorized, full SQL |
 | Renderer | React 18 + TypeScript | Sama dengan versi web |
 | Styling | Tailwind CSS + CSS variables | Port as-is |
+| Fonts | @fontsource/ibm-plex-* | **Ter-bundle lokal** (subset latin) — bukan Google Fonts remote (§33) |
 | Charts | Recharts | Port as-is |
 | State | Zustand 5 | Port as-is |
-| Config cache | localforage | IndexedDB di renderer (Cell List, Formula) |
 | Build tool | Vite + vite-plugin-electron | Dev HMR + Electron spawn |
 | Packager | electron-builder | NSIS installer |
 | Testing | Vitest | Unit test utils |
@@ -587,6 +589,7 @@ Sebelum build, siapkan:
 
 | Versi | Tanggal | Perubahan |
 |-------|---------|-----------|
+| 1.10.0 | 2026-07-27 | **Hardening distribusi (§33)** — audit menyeluruh menjelang publikasi. Dikonfirmasi app tidak punya client jaringan/server/`child_process`/`shell.openExternal`/`autoUpdater`/`eval`, dan allowlist formula (§29) tahan terhadap percobaan bypass (desync batas kutip vs escape `""` DuckDB, komentar `--`/`/* */`, dollar-quoting, escape string `e''`). Sepuluh perbaikan: (1) **Electron 31→43** (31 sudah EOL, Chromium 126 tanpa patch) + rebuild native DuckDB; (2) **signing installer** dikonfigurasi via env `CSC_LINK` + `npm run checksums` → `SHA256SUMS.txt` (`scripts/checksums.cjs`) selama sertifikat belum ada; (3) **`perMachine: true`** — install per-user di `%LOCALAPPDATA%` bisa ditulis malware tanpa elevasi, dan `app.asar`/`duckdb.node` dimuat tiap launch ⇒ slot persistensi; (4) **Google Fonts → `@fontsource` ter-bundle** (subset latin, 7 file/144 KB) — hapus callout per-peluncuran ke Google & ketergantungan internet; (5) **CSP di `<meta>`** selain header (`onHeadersReceived` tak andal untuk `file://` ⇒ produksi berpotensi tanpa CSP), policy jadi `'self'` murni + `object-src`/`base-uri`/`form-action`/`frame-src` `'none'`; (6) **`will-navigate` dikunci ke satu URL** (dulu semua `file://` — bisa memuat HTML lokal attacker *dengan preload bridge*); (7) **opsi dialog pindah ke main process** — renderer kini hanya menyebut `kind`, sebelumnya bisa mengarahkan `defaultPath` ke `~/.ssh` untuk menjebak user mengotorisasi path sensitif; (8) **`writeTempFile` dibatasi `*.csv`**; (9) **toolchain `duckdb` (node-gyp→tar, sumber semua temuan `npm audit`) tak lagi dipaketkan**; (10) **`localforage` + `electron-store` dihapus** — terdaftar tapi tak pernah di-import (§2/§16 dikoreksi). Dokumen baru `SECURITY.md` (threat model + checklist publikasi). Typecheck renderer & electron bersih, 17 unit test lolos. |
 | 1.9.0 | 2026-07-14 | **Streaming parse — fix out-of-memory pada raw data besar (§32):** pipeline parse tidak lagi mematerialisasi CSV/baris enriched di JS heap. CSV diimpor jadi tabel DuckDB (`importCsv`), enrichment berjalan **per-chunk** (~2 juta nilai), hasil di-stage via temp-CSV + `read_csv` (`stageRows`, ~8× lebih cepat dari INSERT parameterized), lalu dedup/merge antar-file + pewarisan eNodeB→cell dipindah ke **SQL** (`buildCellMergeSql`/`buildEnodebMergeSql`, `arg_max` struct + `FILTER` — semantik identik dgn combine JS lama, diverifikasi integration test vs engine asli). Cache per-file dibatasi `CACHE_MAX_VALUES` (file besar tak di-cache). `resetDb`: `SET memory_limit` (~½ RAM) + `temp_directory` (spill; DB tetap `:memory:`, non-persisten). `main.ts`: heap V8 main process dinaikkan (`v8.setFlagsFromString --max-old-space-size`, ½ RAM clamp 4–16 GB). Hasil ukur (300k baris × 60 counter, 170 MB): parse 52 dtk, heap JS puncak <600 MB (selesai bahkan dgn heap dibatasi 768 MB) vs pipeline lama yang butuh beberapa GB dan crash OOM. **UI:** dark mode kini default (`data-theme="dark"` di `index.html` + store `theme: "dark"`; toggle Light tetap ada di Header). |
 | 1.0.0 | 2026-06-05 | Port awal dari `cr-monitoring-web` v1.3.1. Engine: DuckDB menggantikan AlaSQL + Papa Parse. Komunikasi: Electron IPC menggantikan Web Worker. Alur dua-fase (Generate → Calculate). `autoQuoteFormula` untuk formula compatibility. |
 | 1.1.0 | 2026-06-05 | **Build (VS 2026):** upgrade `node-gyp`→^12.3.0 & `@electron/rebuild`→^4.0.4, patch `fmt/format.h` (lihat §5). **Perf parse:** `insertRows` pakai 1 transaksi + chunk `~16000/C` (dari `~900/C`); loop enrichment precompute kolom counter per file (hapus ~87 juta `toLowerCase`). **Fix `autoQuoteFormula`:** fallback tokenizer untuk identifier ber-titik + hyphen + suffix unit (§8). **Chart:** toggle dynamic Y-axis Auto-fit/0-based (§19). **KPI Coverage:** deteksi & peringatan dini KPI yang counter-nya absen di CSV + opsi keluarkan dari agregasi (§18). |
@@ -1091,6 +1094,149 @@ dieksekusi Excel/Sheets saat file dibuka.
 > **Sisa risiko (belum ditutup):** tak ada lagi yang menonjol dari trio ini. Guard `kpi:parse` (poin 2)
 > juga menutup potensi info-disclosure via path CSV sembarang yang sebelumnya ditandai. Jangan
 > memperlebar `ALLOWED_FUNCS` (§29) atau melewati `quoteIdent`/`assertAuthorizedPath` di jalur baru.
+
+---
+
+## 33. Hardening Distribusi — Runtime, Installer & Permukaan Renderer (v1.10.0)
+
+**File:** `electron/main.ts`, `electron/preload.ts`, `index.html`, `src/main.tsx`,
+`src/ipc/ipcClient.ts`, `src/types/index.ts`, `src/components/{Sidebar,KPIChart,RawExportPage}.tsx`,
+`electron-builder.yml`, `scripts/checksums.cjs` (**baru**), `SECURITY.md` (**baru**).
+
+§29 dan §31 mengunci jalur **data** (isi CSV → SQL → file). §33 menutup sisi lain: **runtime dan
+cara aplikasi didistribusikan**. Audit mengonfirmasi app tidak punya client jaringan, server,
+`child_process`, `shell.openExternal`, `autoUpdater`, maupun `eval` — jadi ia tidak bisa "menelepon
+pulang" atau menerima koneksi masuk. Yang tersisa adalah tujuh celah berikut.
+
+### 1. Electron 31 → 43 (EOL runtime)
+
+Electron 31 (Chromium 126) sudah **end-of-life** — ±1 tahun CVE Chromium tanpa patch, di proses
+yang sama dengan preload IPC bridge. Dinaikkan ke **Electron 43.2.0** (Chromium 150, Node ABI 148).
+**Konsekuensi operasional:** ABI native berubah ⇒ `npm run rebuild` wajib (lihat §5), kalau tidak
+app gagal start.
+
+> **⚠️ Blocker C++20 — `/std:c++17` wajib di-patch (v1.10.0).** Upgrade ini **gagal build** pada
+> percobaan pertama. Header Node milik Electron menentukan C++ standard lewat `common.gypi`:
+>
+> | Electron | flag di `common.gypi` |
+> |----------|------------------------|
+> | 31.7.7 | `-std:c++17` |
+> | 43.2.0 | **`-std:c++20`** |
+>
+> DuckDB 1.4.4 membawa **ICU 66** yang tidak C++20-clean — `icu_66::Measure::operator==` jadi
+> ambigu karena aturan *rewritten operator* C++20 (jejaknya di log: `[synthesized expression
+> 'y == x']`). DuckDB 1.4.4 sudah rilis terbaru, jadi menaikkan versi bukan jalan keluar.
+>
+> **Fix:** `"/std:c++17"` ditambahkan ke `msvs_settings.VCCLCompilerTool.AdditionalOptions` di
+> `node_modules/duckdb/binding.gyp`. Ini bekerja karena `AdditionalOptions` dari binding.gyp
+> ditempel **setelah** flag common.gypi di `.vcxproj` yang dihasilkan
+> (`/Zc:__cplusplus -std:c++20 /Zm2000 /bigobj /GR /std:c++17`) dan di MSVC **flag `/std:` terakhir
+> yang menang**. Diverifikasi end-to-end: modul benar-benar ter-`require` dan menjalankan
+> DDL/INSERT/agregat di dalam main process Electron 43.
+>
+> Patch ini **ikut di `patches/duckdb+1.4.4.patch`** bersama patch `fmt` lama (§5) — regen dengan:
+> `npx patch-package duckdb --include '(format\.h|binding\.gyp)$'`. Tanpa patch ini, build di PC
+> lain akan gagal dengan error ICU yang sama.
+
+> **⏱️ Biaya build:** link DuckDB memakai `WholeProgramOptimization` + `/LTCG:INCREMENTAL` (default
+> konfigurasi Release node-gyp). LTCG menunda code generation ke tahap link, jadi `link.exe`
+> mengoptimasi seluruh program (±366 unit translasi + ICU) dalam **satu** proses — terukur di mesin
+> dev: **±9 GB RAM** dan ±50 menit CPU hanya untuk tahap link. Ini murni biaya **build-time**, tidak
+> berpengaruh ke RAM aplikasi saat dipakai (app dibatasi `memory_limit` DuckDB, §32). Kalau mesin
+> build kekurangan RAM, `WholeProgramOptimization: false` + `/LTCG:OFF` memangkasnya drastis dengan
+> tukar-guling sedikit performa runtime.
+
+### 2. Installer tak bertanda tangan (risiko distribusi terbesar)
+
+Installer yang tidak ditandatangani **tidak bisa dibedakan dari salinan yang sudah disisipi
+payload**. Ini vektor paling nyata untuk "app saya jadi backdoor di PC orang": bukan lewat bug di
+kode, tapi lewat .exe yang diganti di tengah jalan. `electron-builder.yml` kini sudah dikonfigurasi
+untuk signing (`signingHashAlgorithms: sha256` + timestamp RFC3161), sertifikat diambil dari env
+(`CSC_LINK`/`CSC_KEY_PASSWORD`) sehingga tak pernah masuk git. Selama sertifikat belum ada,
+`npm run checksums` menulis `release/SHA256SUMS.txt` — **publikasikan hash lewat kanal berbeda dari
+installernya** (wiki/chat/email), karena file hash yang menempel di share yang sama bisa ikut
+diganti. Detail: `SECURITY.md`.
+
+### 3. Direktori instalasi bisa ditulis user (`perMachine`)
+
+Default NSIS electron-builder adalah per-user → `%LOCALAPPDATA%\Programs\…`, yang bisa ditulis
+**proses apa pun milik user itu, tanpa elevasi**. Karena `app.asar` dan `duckdb.node` (unpacked)
+di-load setiap peluncuran, itu memberi malware biasa slot persistensi yang berjalan memakai nama &
+ikon aplikasi ini. Kini `perMachine: true` (Program Files, butuh token admin) +
+`allowToChangeInstallationDirectory: false` (kalau user boleh mengarahkan balik ke folder
+user-writable, masalahnya kembali).
+
+### 4. Google Fonts → font ter-bundle
+
+`index.html` dulu menarik IBM Plex dari `fonts.googleapis.com` **setiap peluncuran**: bocornya
+telemetri pemakaian ke pihak ketiga, ketergantungan internet (jaringan telco/OT umumnya tertutup),
+dan konten remote di renderer ber-privilege. Diganti `@fontsource/ibm-plex-{sans,mono}`, di-import
+di `src/main.tsx`, subset **latin saja** (7 file / 144 KB — versi semua-subset 40 file / 514 KB).
+Vite meng-emit `.woff2` ke `dist/` dan menulis ulang URL-nya ⇒ paket sepenuhnya self-contained.
+
+### 5. CSP yang mungkin tak pernah aktif
+
+CSP produksi dulu **hanya** dikirim lewat `onHeadersReceived`, yang bukan pembawa andal untuk
+dokumen `file://` (dan app terpaket dimuat via `file://`) — artinya produksi berpotensi berjalan
+**tanpa CSP sama sekali**. Kini policy dideklarasikan di **dua** tempat: `<meta http-equiv>` di
+`index.html` (yang otoritatif) **dan** header di `main.ts`. Karena semua aset sudah lokal, policy
+jadi `'self'` murni tanpa origin remote, ditambah `object-src 'none'`, `base-uri 'none'`,
+`form-action 'none'`, `frame-src 'none'`. `connect-src 'self'` = renderer terkompromi tak punya
+kanal keluar untuk eksfiltrasi.
+
+### 6. `will-navigate` mengizinkan semua `file://`
+
+Dulu produksi menerima **`file://` apa pun**. Renderer yang bermasalah bisa menavigasi ke file lokal
+sembarang; bila file itu HTML (mis. yang sudah didrop attacker), ia dimuat **dengan preload bridge
+menempel** — mempromosikan bug renderer jadi akses filesystem. Kini allowlist tepat **satu URL**
+(`appIndexUrl()` via `pathToFileURL`).
+
+### 7. Opsi dialog dikirim mentah dari renderer
+
+Hasil dialog **menjadi path terotorisasi** (`pathGuard`, §31), jadi siapa yang mengontrol tampilan
+dialog ikut mengontrol apa yang diotorisasi user. Dulu `options` diteruskan apa adanya ke
+`dialog.showOpenDialog`, sehingga renderer terkompromi bisa membuka picker berjudul
+"Select Cell List" yang `defaultPath`-nya sudah berada di `C:\Users\…\.ssh` — sekali user menekan
+OK, private key itu terbaca lewat `kpi:readTextFile`.
+
+Kini renderer hanya menyebut **peran file**, main process yang menentukan judul/filter/direktori:
+
+| Channel | Payload lama | Payload baru |
+|---------|--------------|--------------|
+| `kpi:openFileDialog` | `Electron.OpenDialogOptions` | `kind: 'counter' \| 'cellList' \| 'formula'` |
+| `kpi:openSaveDialog` | `Electron.SaveDialogOptions` | `kind: 'rawExport' \| 'chartExport'`, `suggestedName?` |
+
+`suggestedName` hanya **hint**: `safeCsvName()` mereduksinya ke basename polos berekstensi `.csv`
+(karakter ilegal Windows di-strip, direktori dibuang) ⇒ dialog selalu terbuka di lokasi default OS,
+bukan yang dipilih renderer. Tipe `FileDialogKind`/`SaveDialogKind` di `src/types/index.ts`.
+
+### 8. `kpi:writeTempFile` tanpa batasan nama
+
+Traversal sudah diblok sejak §29 (`path.basename`), tapi nama file masih bebas — renderer bisa
+menaruh byte apa pun di `%TEMP%\kpi-monitor\` dengan nama `.bat`/`.dll` sebagai tempat singgah
+payload tahap dua. Kini memakai `safeCsvName()` yang sama ⇒ hanya `*.csv`.
+
+### 9. Toolchain build ikut terpaket
+
+`duckdb` membawa `node-gyp` → `cacache` → `tar` di dalam paketnya (sumber **semua** temuan
+`npm audit` di dependency produksi: 6 high + 1 critical). Semuanya build-time; tak satu pun
+di-`require` saat runtime, tapi electron-builder tetap memaketkannya. `files` di
+`electron-builder.yml` kini mengecualikan `node_modules/duckdb/node_modules/**`, `src/`, `test/`,
+dan intermediate `build/` (`*.obj`, `*.lib`, …). `@mapbox/node-pre-gyp` — satu-satunya dependency
+duckdb yang **memang** dipakai saat runtime oleh `lib/duckdb-binding.js` — ter-hoist ke
+`node_modules/` top-level jadi tidak ikut terkecualikan.
+
+### 10. Dependency tak terpakai dihapus
+
+`localforage` dan `electron-store` terdaftar di `dependencies` tapi **tidak pernah di-import**
+(diverifikasi dengan grep atas seluruh `src/` + `electron/`). Keduanya dihapus; `electron-store`
+juga dikeluarkan dari `rollupOptions.external` di `vite.config.ts`. §2 dan §16 yang menyebut
+localforage sebagai cache config sudah dikoreksi — persistensi config memang tidak pernah ada.
+
+> **Sisa risiko yang tak bisa ditutup dengan allowlist:** CSV tetap diumpankan ke parser CSV
+> **native** DuckDB, dan `duckdb.node` berjalan di main process dengan privilege Node penuh. Bug
+> memory-safety di sana = RCE tanpa penghalang di level JavaScript. Mitigasi satu-satunya: jaga
+> `duckdb` tetap ter-update (`npm outdated duckdb`). Lihat `SECURITY.md` §1.
 
 ---
 

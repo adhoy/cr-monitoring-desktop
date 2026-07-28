@@ -100,11 +100,10 @@ export function RawExportPage() {
     const ipc = getIpcClient();
     const suffix = source === "cell" ? "cell" : "enodeb";
     const busySuffix = useBusy ? "_busyhour" : "";
-    const save = await ipc.openSaveDialog({
-      title: "Save Raw Data CSV",
-      defaultPath: `raw_data_${suffix}${busySuffix}_${startDay}_${endDay}.csv`,
-      filters: [{ name: "CSV", extensions: ["csv"] }],
-    });
+    const save = await ipc.openSaveDialog(
+      "rawExport",
+      `raw_data_${suffix}${busySuffix}_${startDay}_${endDay}.csv`,
+    );
     if (save.canceled || !save.filePath) return;
 
     setBusy(true);

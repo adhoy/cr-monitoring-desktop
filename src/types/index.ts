@@ -164,18 +164,21 @@ export interface SaveDialogResult {
   filePath?: string;
 }
 
+/**
+ * The file roles the app can ask the user to pick. The renderer names a role and
+ * the main process decides how the dialog looks — it never accepts raw Electron
+ * dialog options, since a dialog's outcome becomes an authorised filesystem path.
+ */
+export type FileDialogKind = "counter" | "cellList" | "formula";
+export type SaveDialogKind = "rawExport" | "chartExport";
+
 export interface ElectronAPI {
   appVersion: () => Promise<string>;
-  openFileDialog: (options: {
-    title?: string;
-    filters?: { name: string; extensions: string[] }[];
-    properties?: ("openFile" | "multiSelections")[];
-  }) => Promise<OpenDialogResult>;
-  openSaveDialog: (options: {
-    title?: string;
-    defaultPath?: string;
-    filters?: { name: string; extensions: string[] }[];
-  }) => Promise<SaveDialogResult>;
+  openFileDialog: (kind: FileDialogKind) => Promise<OpenDialogResult>;
+  openSaveDialog: (
+    kind: SaveDialogKind,
+    suggestedName?: string,
+  ) => Promise<SaveDialogResult>;
   readTextFile: (filePath: string) => Promise<string>;
   writeTempFile: (name: string, content: string) => Promise<string>;
   writeTextFile: (filePath: string, content: string) => Promise<string>;

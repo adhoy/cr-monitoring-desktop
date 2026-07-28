@@ -693,11 +693,10 @@ function ChartPanel({
     if (!csv) return;
     const baseName = (isDay ? dayCompareData?.name : timelineData?.name) ?? "chart";
     const ipc = getIpcClient();
-    const { canceled, filePath } = await ipc.openSaveDialog({
-      title: "Export Chart CSV",
-      defaultPath: `${safeName(baseName)}_${isDay ? "daycompare" : "timeline"}.csv`,
-      filters: [{ name: "CSV", extensions: ["csv"] }],
-    });
+    const { canceled, filePath } = await ipc.openSaveDialog(
+      "chartExport",
+      `${safeName(baseName)}_${isDay ? "daycompare" : "timeline"}.csv`,
+    );
     if (canceled || !filePath) return;
     await ipc.writeTextFile(filePath, csv);
   };

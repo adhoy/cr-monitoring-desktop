@@ -1,6 +1,6 @@
 {
   "name": "cr-monitoring-desktop",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "private": true,
   "description": "KPI Monitoring Desktop App — Electron + DuckDB",
   "author": "Adhy Permana <adhy.permana05@gmail.com>",
@@ -12,12 +12,13 @@
     "preview": "vite preview",
     "postinstall": "patch-package",
     "rebuild": "electron-rebuild -f -w duckdb",
+    "checksums": "node scripts/checksums.cjs",
     "test": "vitest run"
   },
   "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/ibm-plex-sans": "^5.3.0",
     "duckdb": "^1.2.2",
-    "electron-store": "^10.0.0",
-    "localforage": "^1.10.0",
     "lucide-react": "^0.456.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -30,7 +31,7 @@
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
-    "electron": "^31.0.0",
+    "electron": "^43.2.0",
     "electron-builder": "^25.0.0",
     "node-gyp": "^12.3.0",
     "patch-package": "^8.0.1",
