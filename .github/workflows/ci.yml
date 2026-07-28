@@ -13,8 +13,23 @@ concurrency:
 
 jobs:
   verify:
-    name: Typecheck, test, build
-    runs-on: ubuntu-latest
+    name: Typecheck, test, build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is the primary distribution target, and the security boundary
+        # leans on `path`, whose behaviour differs by platform — `path.basename`
+        # treats `\` as a separator only on Windows. The first CI run caught
+        # exactly that discrepancy, so both platforms are worth the minutes. If
+        # runner cost becomes an issue, keep windows-latest: it is the one users
+        # actually install on.
+        os: [ubuntu-latest, windows-latest]
+
+    # bash on both platforms, so the shell steps below need no per-OS variant.
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4

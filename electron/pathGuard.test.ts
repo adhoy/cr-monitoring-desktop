@@ -30,13 +30,22 @@ describe('assertAuthorizedPath', () => {
     expect(() => assertAuthorizedPath(p)).not.toThrow()
   })
 
-  it('canonicalises, so separator and traversal spellings cannot defeat it', () => {
-    const target = path.resolve('C:/data/cellist.csv')
+  it('canonicalises, so traversal spellings cannot defeat it', () => {
+    // Built from the real cwd so the assertions hold on Windows and POSIX alike:
+    // `path.resolve` only understands `C:\…` and backslash separators on Windows.
+    const target = path.resolve('data', 'cellist.csv')
     authorizePath(target)
-    // Same file, written three different ways — all must resolve to the same key.
     expect(() => assertAuthorizedPath(target)).not.toThrow()
-    expect(() => assertAuthorizedPath('C:/data/../data/cellist.csv')).not.toThrow()
-    expect(() => assertAuthorizedPath('C:\\data\\cellist.csv')).not.toThrow()
+    // Same file, spelled with a detour — must resolve to the same key.
+    expect(() => assertAuthorizedPath(path.resolve('data', '..', 'data', 'cellist.csv'))).not.toThrow()
+    expect(() => assertAuthorizedPath(path.join(process.cwd(), 'data', 'cellist.csv'))).not.toThrow()
+  })
+
+  it.runIf(process.platform === 'win32')('treats backslash spellings as the same file on Windows', () => {
+    const target = path.resolve('C:/winonly/cellist.csv')
+    authorizePath(target)
+    expect(() => assertAuthorizedPath('C:\\winonly\\cellist.csv')).not.toThrow()
+    expect(() => assertAuthorizedPath('C:\\winonly\\..\\winonly\\cellist.csv')).not.toThrow()
   })
 
   it('authorising one file does not authorise its siblings or its directory', () => {

@@ -290,9 +290,26 @@ describe('safeCsvName', () => {
   })
 
   it('strips directories so the renderer cannot choose a location', () => {
+    // Forward slashes are separators on every platform.
     expect(safeCsvName('C:/Users/adhy/.ssh/id_rsa', 'x.csv')).toBe('id_rsa.csv')
     expect(safeCsvName('../../../evil.csv', 'x.csv')).toBe('evil.csv')
-    expect(safeCsvName('..\\..\\Startup\\run.csv', 'x.csv')).toBe('run.csv')
+  })
+
+  it('never lets a path separator survive, whatever the spelling', () => {
+    // The guarantee is platform-independent even though the exact output is not:
+    // `path.basename` treats `\` as a separator only on Windows, so elsewhere the
+    // backslashes fall to the illegal-character replacement instead. Either way
+    // the result is a single bare file name — no traversal, no directory.
+    for (const attempt of [
+      '..\\..\\Startup\\run.csv',
+      'C:\\Windows\\System32\\evil.csv',
+      '../../etc/passwd',
+      'sub/dir/report.csv',
+    ]) {
+      const out = safeCsvName(attempt, 'x.csv')
+      expect(out).not.toMatch(/[/\\]/)
+      expect(out.toLowerCase().endsWith('.csv')).toBe(true)
+    }
   })
 
   it('replaces characters Windows forbids in a file name', () => {
