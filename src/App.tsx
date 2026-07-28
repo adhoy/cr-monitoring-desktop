@@ -8,6 +8,7 @@ import { DataTable } from "@/components/DataTable";
 import { KPIChart } from "@/components/KPIChart";
 import { EmptyState, LoadingState, ReadyState, ErrorState, DesignSystemModal } from "@/components/States";
 import { RawExportPage } from "@/components/RawExportPage";
+import { csvEsc } from "@/utils/csvExport";
 
 const { c } = T;
 
@@ -27,13 +28,7 @@ export default function App() {
 
   const handleExport = () => {
     const lines = [["Scope", "KPI", "Unit", "Before", "After", "Delta", "DeltaPct", "Trend"].join(",")];
-    const esc = (v: unknown) => {
-      let str = v == null ? "" : String(v);
-      // Guard against spreadsheet formula injection (leading = + - @ / tab / CR),
-      // without corrupting genuine numbers like a negative delta.
-      if (/^[=+\-@\t\r]/.test(str) && !Number.isFinite(Number(str))) str = "'" + str;
-      return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
-    };
+    const esc = csvEsc;
     for (const r of filteredTableRows) {
       lines.push(
         [r.scope, r.kpiName, r.unit, r.before.toFixed(4), r.after.toFixed(4), r.delta.toFixed(4), r.deltaPct.toFixed(4), r.trend]

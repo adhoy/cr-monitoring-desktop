@@ -90,6 +90,10 @@ cr-monitoring-desktop/
 ├── electron/
 │   ├── main.ts              ← Electron entry point, window, IPC registration
 │   ├── preload.ts           ← contextBridge: eksposes window.electronAPI ke renderer
+│   ├── security.ts          ← BARU (v1.10.1/§34): SELURUH batas sanitasi main process
+│   ├── security.test.ts     ← BARU: 41 test — threat model terkodifikasi
+│   ├── pathGuard.ts         ← Otorisasi path hasil dialog (§31)
+│   ├── pathGuard.test.ts    ← BARU: 6 test
 │   └── duckdb-handler.ts    ← ENGINE: parse + query DuckDB (pengganti dataWorker.ts)
 │
 ├── src/
@@ -1237,6 +1241,81 @@ localforage sebagai cache config sudah dikoreksi — persistensi config memang t
 > **native** DuckDB, dan `duckdb.node` berjalan di main process dengan privilege Node penuh. Bug
 > memory-safety di sana = RCE tanpa penghalang di level JavaScript. Mitigasi satu-satunya: jaga
 > `duckdb` tetap ter-update (`npm outdated duckdb`). Lihat `SECURITY.md` §1.
+
+---
+
+## 34. Uji Regresi Batas Keamanan + CI (v1.10.1)
+
+**File:** `electron/security.ts` (**baru**), `electron/security.test.ts` (**baru**),
+`electron/pathGuard.test.ts` (**baru**), `src/utils/csvExport.ts` (**baru**),
+`src/utils/csvExport.test.ts` (**baru**), `vitest.config.ts` (**baru**),
+`.github/workflows/ci.yml` (**baru**).
+
+**Masalah:** seluruh hardening §29/§31/§33 bertumpu pada segelintir fungsi — dan **tak satu pun
+punya test**. 17 test yang ada semuanya di `src/utils/` (parser CSV & validasi format); tidak ada
+yang menyentuh `isSafeQuotedFormula`, `quoteIdent`, `autoQuoteFormula`, `assertAuthorizedPath`,
+`safeCsvName`, atau `csvEsc`. Lebih buruk, §31 dan §32 **mengklaim** verifikasi terhadap engine
+DuckDB asli, tapi integration test itu tak pernah ter-commit — jadi klaimnya tak bisa diulang
+siapa pun. Satu refactor di `duckdb-handler.ts` bisa membuka kembali lubang SQL injection tanpa
+ada yang berbunyi.
+
+### Konsolidasi jadi satu permukaan teruji
+
+`electron/security.ts` mengumpulkan **semua** primitif sanitasi main process — `sqlStr`,
+`quoteIdent`, `autoQuoteFormula`, `isSafeQuotedFormula`/`ALLOWED_FUNCS`, `finiteNum`/`safeWin`/
+`safeScope`, `csvEsc`, `safeCsvName`. Modul ini **wajib tetap murni** (tanpa import `electron`,
+tanpa I/O) supaya bisa diuji tanpa runtime Electron — dan itu pula yang membuat CI bisa menjaganya
+tanpa DuckDB.
+
+`src/utils/csvExport.ts` menyatukan **tiga salinan byte-identik** escaper CSV (dulu di `KPIChart`,
+di dalam handler export `App`, dan di main process). Duplikasi logika keamanan adalah cara sebuah
+perbaikan diam-diam kembali bocor: satu salinan ditambal, dua lainnya tetap berlubang. Main process
+tetap punya salinannya sendiri (tak bisa import dari `src/`), jadi keduanya harus dijaga selaras —
+tercatat di komentar kedua file.
+
+### Cakupan test: 17 → **69**
+
+Test ditulis sebagai **rekaman threat model**, bukan sekadar rekaman kode — tiap blok menyebut
+serangan yang dicegahnya: payload header CSV `x" DOUBLE); COPY … TO 'pwn.bat'; --`,
+`read_text('…/id_rsa')`, subquery, kurung tak seimbang, dollar-quoting `$$`, escape string `e''`,
+desync batas kutip, DDE `=cmd|' /c calc'!A0`, traversal `../../Startup/run.csv`, dan otorisasi
+path yang **per-file, bukan per-folder**.
+
+Dua perilaku mengejutkan ikut dipatok agar perubahan berikutnya menjadi keputusan sadar:
+- `finiteNum(null)` → `0` (bukan throw), karena `Number(null) === 0`. Tak berbahaya — 0 adalah
+  batas timestamp yang sah dan tak mengubah bentuk SQL — tapi tak sesuai dugaan.
+- `csvEsc('+1')` → `'+1'` **tanpa** prefiks, karena pengecualian angka. Justru aman: nilai yang
+  parse sebagai angka finite tak bisa sekaligus membawa payload formula.
+
+### Pengerasan yang ketahuan saat menulis test
+
+`isSafeQuotedFormula` dulu **meloloskan** `1 --`. Tak bisa mengeksekusi apa pun (semua keyword
+tetap tertolak), tapi `-`, `/`, `*` semuanya aritmetika yang sah, sehingga `--` atau `/* */`
+lolos cek karakter dan mengomentari sisa `SELECT` yang dihasilkan — satu formula buruk
+menggagalkan seluruh query. Komentar tak punya kegunaan sah di formula KPI ⇒ ditolak langsung.
+
+### CI (`.github/workflows/ci.yml`)
+
+Berjalan di setiap PR & push ke `main`: `npm ci` → typecheck renderer → typecheck main →
+`npm test` → `vite build` → dua asersi bundel.
+
+**`npm run rebuild` sengaja TIDAK ada di CI.** Kompilasi DuckDB butuh ±9 GB RAM untuk tahap link
+LTCG dan ±50 menit CPU (§33.1); runner standar GitHub akan timeout atau thrashing. Justru karena
+itu logika keamanan dipindah ke fungsi murni — batasnya bisa diverifikasi tiap PR tanpa DuckDB.
+
+Dua asersi bundel menjaga hal yang tak terlihat oleh typecheck maupun unit test:
+1. **Tidak ada aset remote** di `dist/` — kalau `<link>` ke Google Fonts kembali, itu callout
+   per-peluncuran ke pihak ketiga dari renderer yang memegang preload bridge (§33.4).
+2. **Meta tag CSP masih ada** di `dist/index.html` — inilah yang benar-benar memberlakukan policy
+   untuk dokumen `file://`; hilangnya berarti produksi diam-diam berjalan tanpa CSP (§33.5).
+
+Keduanya diuji negatif secara lokal (sengaja disuntik regresi → asersi gagal seperti seharusnya).
+
+> `vitest.config.ts` dipisah dari `vite.config.ts` karena `vite-plugin-electron-renderer` menulis
+> ulang builtin Node (`path`, `fs`) jadi shim renderer — menyeretnya ke test membuat
+> `electron/security.ts` gagal saat import ("require is not defined"). Config test juga yang
+> memasukkan `electron/**/*.test.ts`; tanpa itu, separuh kode yang berjalan dengan privilege Node
+> penuh tak akan pernah terjaring.
 
 ---
 

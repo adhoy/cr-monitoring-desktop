@@ -6,6 +6,7 @@ import v8 from 'v8'
 import { pathToFileURL } from 'url'
 import { registerDuckDBHandlers } from './duckdb-handler'
 import { authorizePath, assertAuthorizedPath } from './pathGuard'
+import { safeCsvName } from './security'
 
 // Raise the main-process V8 heap ceiling before any large parse allocates. The
 // parse pipeline streams in chunks so the heap should stay small, but the V8
@@ -105,18 +106,6 @@ const SAVE_DIALOG_TITLES = new Map<SaveKind, string>([
   ['rawExport', 'Save Raw Data CSV'],
   ['chartExport', 'Export Chart CSV'],
 ])
-
-/**
- * Reduce a renderer-suggested file name to a bare, safe `*.csv` basename. Only
- * the name is honoured — never a directory — so the dialog always opens in the
- * OS default location rather than one the renderer chose.
- */
-function safeCsvName(suggested: unknown, fallback: string): string {
-  const base = path.basename(String(suggested ?? '')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
-  const trimmed = base.replace(/^[.\s]+/, '').trim()
-  if (!trimmed) return fallback
-  return trimmed.toLowerCase().endsWith('.csv') ? trimmed : `${trimmed}.csv`
-}
 
 // IPC: native file picker. Chosen paths are authorised so they can later be read
 // back via kpi:readTextFile (config CSVs) or parsed by DuckDB.

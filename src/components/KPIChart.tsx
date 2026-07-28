@@ -14,6 +14,7 @@ import { T, CHART_PALETTE, resolveVar } from "@/design/tokens";
 import { useAppStore } from "@/store/useAppStore";
 import { getIpcClient } from "@/ipc/ipcClient";
 import { enumerateDays, dayLabel, dtWindow } from "@/utils/timeRange";
+import { csvEsc } from "@/utils/csvExport";
 import type { TimelineData, DayCompareData, TimeWindow } from "@/types";
 
 const { c, f, sz, sp, r } = T;
@@ -50,13 +51,6 @@ const unitSuffix = (u: string) => (u === "%" ? "%" : u === "Mbps" ? " Mbps" : ""
 /* ── CSV export helpers ──────────────────────────────────── */
 
 /** Quote a CSV field when it contains a delimiter, quote, or newline. */
-const csvEsc = (v: unknown) => {
-  let s = v == null ? "" : String(v);
-  // Guard against spreadsheet formula injection (leading = + - @ / tab / CR),
-  // without corrupting genuine numbers like a negative value.
-  if (/^[=+\-@\t\r]/.test(s) && !Number.isFinite(Number(s))) s = "'" + s;
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-};
 
 /** Full local datetime "M/D/YYYY H:MM" for timeline CSV rows. */
 const fmtTsFull = (ts: number) => {
