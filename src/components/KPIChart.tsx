@@ -516,7 +516,11 @@ function TimelineChart({
   /** Daily granularity: x-axis ticks/tooltip show dates (1 point per day). */
   daily?: boolean;
 }) {
-  const gradId = "tl-" + useId().replace(/[:]/g, "");
+  const uid = useId().replace(/[:]/g, "");
+  const gradId = "tl-" + uid;
+  // Hatch patterns for the dual-mode period bands (see the bands block below).
+  const hatchB = "hb-" + uid;
+  const hatchA = "ha-" + uid;
   const fmtX = daily ? fmtDay : fmtTs;
   const series = data.datasets[0]; // single aggregate series
   const series2 = data2?.datasets[0];
@@ -622,6 +626,27 @@ function TimelineChart({
               <stop key={i} offset={`${(s.o * 100).toFixed(3)}%`} stopColor={s.c} />
             ))}
           </linearGradient>
+          {/* Dual mode: the period bands can no longer be told apart by hue, so
+              they use the texture channel instead — one hatch at 45° and its
+              135° mirror, tone-on-tone. Direction carries "Before vs After"
+              without spending any colour, which the two series now own. */}
+          {dual &&
+            ([
+              [hatchB, 45],
+              [hatchA, 135],
+            ] as const).map(([pid, deg]) => (
+              <pattern
+                key={pid}
+                id={pid}
+                width="7"
+                height="7"
+                patternUnits="userSpaceOnUse"
+                patternTransform={`rotate(${deg})`}
+              >
+                <rect width="7" height="7" fill={NEUTRAL} fillOpacity={0.035} />
+                <line x1="0" y1="0" x2="0" y2="7" stroke={NEUTRAL} strokeWidth="1" strokeOpacity={0.13} />
+              </pattern>
+            ))}
         </defs>
         <CartesianGrid stroke={rc.grid} vertical={false} />
         <XAxis
@@ -676,9 +701,11 @@ function TimelineChart({
             yAxisId="left"
             x1={bBand[0]}
             x2={bBand[1]}
-            fill={dual ? NEUTRAL : rc.chartA}
-            fillOpacity={dual ? 0.05 : 0.08}
-            stroke="none"
+            fill={dual ? `url(#${hatchB})` : rc.chartA}
+            fillOpacity={dual ? 1 : 0.08}
+            stroke={dual ? NEUTRAL : "none"}
+            strokeOpacity={dual ? 0.22 : undefined}
+            strokeDasharray={dual ? "4 4" : undefined}
             label={dual ? { value: "BEFORE", position: "insideTopLeft", fill: rc.textMuted, fontSize: 9 } : undefined}
           />
         )}
@@ -687,9 +714,11 @@ function TimelineChart({
             yAxisId="left"
             x1={aBand[0]}
             x2={aBand[1]}
-            fill={dual ? NEUTRAL : rc.chartB}
-            fillOpacity={dual ? 0.05 : 0.08}
-            stroke="none"
+            fill={dual ? `url(#${hatchA})` : rc.chartB}
+            fillOpacity={dual ? 1 : 0.08}
+            stroke={dual ? NEUTRAL : "none"}
+            strokeOpacity={dual ? 0.22 : undefined}
+            strokeDasharray={dual ? "4 4" : undefined}
             label={dual ? { value: "AFTER", position: "insideTopLeft", fill: rc.textMuted, fontSize: 9 } : undefined}
           />
         )}
