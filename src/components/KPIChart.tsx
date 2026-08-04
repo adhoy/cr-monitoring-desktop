@@ -1,6 +1,10 @@
 import { useId, useMemo, useRef, useState } from "react";
 import {
+  Area,
+  Bar,
   CartesianGrid,
+  Cell,
+  ComposedChart,
   Legend,
   Line,
   LineChart,
@@ -20,6 +24,12 @@ import type { TimelineData, DayCompareData, TimeWindow } from "@/types";
 const { c, f, sz, sp, r } = T;
 
 type ChartMode = "timeline" | "dayCompare";
+
+/** Mark type for the Timeline panel. Session-local, per panel (like `sizes`). */
+type ChartType = "line" | "bar" | "area";
+
+/** Bars are capped so a dense range leaves air between marks, never a solid block. */
+const BAR_MAX_W = 24;
 
 /** Panel sizing for the resizable chart cards (session-local, in px). */
 const PANEL_DEFAULT_H = 320;
@@ -408,16 +418,59 @@ function ColumnsToggle({ cols, onChange }: { cols: 1 | 2; onChange: (c: 1 | 2) =
   );
 }
 
-/* ── TimelineChart (aggregate trend, B/A-coloured line) ──────
- * One aggregate line over the whole timeline range. Its colour switches by the
- * sidebar's Before / After windows: chartA inside Before, chartB inside After,
- * neutral elsewhere — implemented as a horizontal gradient stroke whose hard
- * stops sit at the window edges. Faint tint bands + a boundary marker reinforce
- * the periods. */
+/* ── ChartTypeSelect (per-panel mark type) ───────────────── */
+const CHART_TYPES: [ChartType, string][] = [
+  ["line", "Line"],
+  ["bar", "Bar"],
+  ["area", "Area"],
+];
+
+function ChartTypeSelect({ value, onChange }: { value: ChartType; onChange: (t: ChartType) => void }) {
+  return (
+    <select
+      value={value}
+      onChange={(e) => onChange(e.target.value as ChartType)}
+      title="Mark type for this chart"
+      style={{
+        fontFamily: f.sans,
+        fontSize: sz.xs,
+        color: c.textSub,
+        background: c.surface2,
+        border: `1px solid ${c.border}`,
+        borderRadius: r.md,
+        padding: "4px 6px",
+        cursor: "pointer",
+        outline: "none",
+        flexShrink: 0,
+      }}
+    >
+      {CHART_TYPES.map(([id, lbl]) => (
+        <option key={id} value={id}>
+          {lbl}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/* ── TimelineChart (aggregate trend, B/A-coloured mark) ──────
+ * One aggregate series over the whole timeline range, drawn as a line, bar or
+ * area (`type`). Its colour switches by the sidebar's Before / After windows:
+ * chartA inside Before, chartB inside After, neutral elsewhere. Faint tint bands
+ * + a boundary marker reinforce the periods.
+ *
+ * The colour is applied two different ways, because the mark's geometry decides
+ * what a gradient means. Line and area are ONE path spanning exactly
+ * domMin..domMax, so an `objectBoundingBox` gradient with hard stops at the
+ * window edges paints them correctly. Bars are one <rect> per point, and that
+ * same gradient would be squeezed into each bar individually — every bar would
+ * come out an identical mini-rainbow. Bars therefore get a flat per-point <Cell>
+ * fill from `colorAt`, which is also more literal: one bar, one period. */
 function TimelineChart({
   data,
   rc,
   yFit,
+  type,
   beforeWin,
   afterWin,
   daily,
@@ -425,6 +478,7 @@ function TimelineChart({
   data: TimelineData;
   rc: ResolvedColors;
   yFit: boolean;
+  type: ChartType;
   beforeWin: TimeWindow | null;
   afterWin: TimeWindow | null;
   /** Daily granularity: x-axis ticks/tooltip show dates (1 point per day). */
@@ -434,7 +488,10 @@ function TimelineChart({
   const fmtX = daily ? fmtDay : fmtTs;
   const series = data.datasets[0]; // single aggregate series
   const chartData = data.labels.map((t, i) => ({ t, value: series?.data[i] ?? null }));
-  const yDomain = yDomainOf(yFit, data.unit, series?.data);
+  // A bar encodes magnitude by its length from the baseline, so a zoomed Y axis
+  // would make it lie (98% vs 99% rendered as a 10x difference). Bars always sit
+  // on zero regardless of the Auto-fit toggle; line/area still honour it.
+  const yDomain = yDomainOf(type === "bar" ? false : yFit, data.unit, series?.data);
 
   // Clamp the Before/After windows to the visible time domain.
   const domMin = data.labels.length ? data.labels[0] : 0;
@@ -464,9 +521,13 @@ function TimelineChart({
   addBand(aBand, rc.chartB);
   stops.push({ o: 1, c: NEUTRAL });
 
+  // Flat per-point colour for bars — the same three periods the gradient paints.
+  const inBand = (band: [number, number] | null, t: number) => !!band && t >= band[0] && t <= band[1];
+  const colorAt = (t: number) => (inBand(bBand, t) ? rc.chartA : inBand(aBand, t) ? rc.chartB : NEUTRAL);
+
   return (
     <ResponsiveContainer width="100%" height="100%">
-      <LineChart data={chartData} margin={{ top: 16, right: 12, left: 0, bottom: 8 }}>
+      <ComposedChart data={chartData} margin={{ top: 16, right: 12, left: 0, bottom: 8 }}>
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="0">
             {stops.map((s, i) => (
@@ -505,18 +566,46 @@ function TimelineChart({
         {/* Faint B/A tint bands (declared before the line so they sit behind) */}
         {bBand && <ReferenceArea x1={bBand[0]} x2={bBand[1]} fill={rc.chartA} fillOpacity={0.08} stroke="none" />}
         {aBand && <ReferenceArea x1={aBand[0]} x2={aBand[1]} fill={rc.chartB} fillOpacity={0.08} stroke="none" />}
-        <Line
-          type="monotone"
-          dataKey="value"
-          name={data.name}
-          stroke={`url(#${gradId})`}
-          strokeWidth={2}
-          dot={false}
-          activeDot={{ r: 4, stroke: rc.text, fill: rc.surface }}
-          connectNulls={false}
-          isAnimationActive={false}
-        />
-      </LineChart>
+        {type === "bar" ? (
+          <Bar
+            dataKey="value"
+            name={data.name}
+            maxBarSize={BAR_MAX_W}
+            radius={[4, 4, 0, 0]}
+            isAnimationActive={false}
+          >
+            {chartData.map((d) => (
+              <Cell key={d.t} fill={colorAt(d.t)} />
+            ))}
+          </Bar>
+        ) : type === "area" ? (
+          <Area
+            type="monotone"
+            dataKey="value"
+            name={data.name}
+            stroke={`url(#${gradId})`}
+            strokeWidth={2}
+            fill={`url(#${gradId})`}
+            fillOpacity={0.1}
+            dot={false}
+            activeDot={{ r: 4, stroke: rc.text, fill: rc.surface }}
+            connectNulls={false}
+            isAnimationActive={false}
+          />
+        ) : (
+          <Line
+            type="monotone"
+            dataKey="value"
+            name={data.name}
+            stroke={`url(#${gradId})`}
+            strokeWidth={2}
+            dot={false}
+            activeDot={{ r: 4, stroke: rc.text, fill: rc.surface }}
+            connectNulls={false}
+            isAnimationActive={false}
+          />
+        )}
+      </ComposedChart>
     </ResponsiveContainer>
   );
 }
@@ -587,6 +676,8 @@ function ChartPanel({
   canClose,
   rc,
   yFit,
+  chartType,
+  onChartType,
   cols,
   size,
   onResize,
@@ -597,6 +688,8 @@ function ChartPanel({
   canClose: boolean;
   rc: ResolvedColors;
   yFit: boolean;
+  chartType: ChartType;
+  onChartType: (id: string, t: ChartType) => void;
   cols: 1 | 2;
   size?: PanelSize;
   onResize: (id: string, w: number, h: number) => void;
@@ -746,6 +839,11 @@ function ChartPanel({
           ))}
         </select>
 
+        {/* Mark type applies to the Timeline (B/A) chart only — see KPIChart. */}
+        {chartMode === "timeline" && (
+          <ChartTypeSelect value={chartType} onChange={(t) => onChartType(id, t)} />
+        )}
+
         {chartMode === "timeline" && seriesData && (
           <div style={{ display: "flex", gap: sp.xs, alignItems: "center", flexWrap: "wrap" }}>
             <StatPill label="Before" value={fmtV(bAvg)} color={rc.chartA} />
@@ -756,6 +854,16 @@ function ChartPanel({
         {chartMode === "timeline" && timelineData?.labels.length ? (
           <span style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}>
             {timelineData.labels.length} points
+          </span>
+        ) : null}
+        {/* The Auto-fit toggle is deliberately ignored for bars; say so, or it
+            just looks like the toggle is broken on this panel. */}
+        {chartMode === "timeline" && chartType === "bar" && yFit ? (
+          <span
+            style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}
+            title="Bars encode value by length, so this panel's Y axis stays at zero even with Auto-fit on."
+          >
+            Y: 0-based
           </span>
         ) : null}
         {chartMode === "dayCompare" && dayCompareData?.datasets.length ? (
@@ -836,7 +944,15 @@ function ChartPanel({
         ) : chartMode === "dayCompare" && dayCompareData ? (
           <DayCompareChart data={dayCompareData} rc={rc} yFit={yFit} />
         ) : timelineData ? (
-          <TimelineChart data={timelineData} rc={rc} yFit={yFit} beforeWin={beforeWin} afterWin={afterWin} daily={granularity === "daily"} />
+          <TimelineChart
+            data={timelineData}
+            rc={rc}
+            yFit={yFit}
+            type={chartType}
+            beforeWin={beforeWin}
+            afterWin={afterWin}
+            daily={granularity === "daily"}
+          />
         ) : null}
       </div>
 
@@ -874,6 +990,11 @@ export function KPIChart() {
   const [cols, setCols] = useState<1 | 2>(1);
   // Per-panel size overrides (session-local), keyed by panel id.
   const [sizes, setSizes] = useState<Record<string, PanelSize>>({});
+  // Per-panel Timeline mark type (session-local, same lifetime as `sizes`).
+  // Day Compare stays line-only: it draws one series per selected day, and bars
+  // would split each hour's band across N days into unreadable slivers.
+  const [types, setTypes] = useState<Record<string, ChartType>>({});
+  const handleChartType = (id: string, t: ChartType) => setTypes((s) => ({ ...s, [id]: t }));
   const handleResize = (id: string, w: number, h: number) => setSizes((s) => ({ ...s, [id]: { w, h } }));
   const handleResetSize = (id: string) =>
     setSizes((s) => {
@@ -952,6 +1073,8 @@ export function KPIChart() {
             canClose={chartPanels.length > 1}
             rc={rc}
             yFit={yFit}
+            chartType={types[panel.id] ?? "line"}
+            onChartType={handleChartType}
             cols={cols}
             size={sizes[panel.id]}
             onResize={handleResize}

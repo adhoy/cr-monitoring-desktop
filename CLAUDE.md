@@ -1,6 +1,6 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.10.0
-**Last Updated**: 2026-07-27
+**Version**: 1.11.0
+**Last Updated**: 2026-08-04
 **Parent Project**: `cr-monitoring-web` (browser version)
 
 ---
@@ -593,6 +593,7 @@ Sebelum build, siapkan:
 
 | Versi | Tanggal | Perubahan |
 |-------|---------|-----------|
+| 1.11.0 | 2026-08-04 | **Jenis chart pada Timeline B/A (§35):** panel Timeline kini bisa digambar sebagai **Line / Bar / Area** lewat dropdown di header panel (default Line, per-panel, session-local — store tak tersentuh). `LineChart` → `ComposedChart` di `TimelineChart` saja; Day Compare tetap line-only karena bar akan memecah band per jam jadi N batang tak terbaca. Pewarnaan periode B/A memakai **dua mekanisme** sesuai geometri mark: line/area tetap gradient stroke (satu path membentang `domMin..domMax`), sedangkan bar memakai `<Cell>` flat per titik (`colorAt`) — gradient yang sama akan dipadatkan ke dalam tiap `<rect>` dan membuat semua bar jadi pelangi mini identik. Mark: bar `maxBarSize 24` + ujung membulat 4px, area fill 10%. **Bar selalu 0-based** meski toggle Auto-fit menyala (§19) karena bar mengkodekan nilai lewat panjang dari baseline; panel memberi penanda `Y: 0-based`. **Dual-axis sengaja tidak ditambahkan** — dua skala Y pada satu chart adalah kesalahan viz yang dikenal; dua ukuran beda skala dipisah ke dua panel. |
 | 1.10.0 | 2026-07-27 | **Hardening distribusi (§33)** — audit menyeluruh menjelang publikasi. Dikonfirmasi app tidak punya client jaringan/server/`child_process`/`shell.openExternal`/`autoUpdater`/`eval`, dan allowlist formula (§29) tahan terhadap percobaan bypass (desync batas kutip vs escape `""` DuckDB, komentar `--`/`/* */`, dollar-quoting, escape string `e''`). Sepuluh perbaikan: (1) **Electron 31→43** (31 sudah EOL, Chromium 126 tanpa patch) + rebuild native DuckDB; (2) **signing installer** dikonfigurasi via env `CSC_LINK` + `npm run checksums` → `SHA256SUMS.txt` (`scripts/checksums.cjs`) selama sertifikat belum ada; (3) **`perMachine: true`** — install per-user di `%LOCALAPPDATA%` bisa ditulis malware tanpa elevasi, dan `app.asar`/`duckdb.node` dimuat tiap launch ⇒ slot persistensi; (4) **Google Fonts → `@fontsource` ter-bundle** (subset latin, 7 file/144 KB) — hapus callout per-peluncuran ke Google & ketergantungan internet; (5) **CSP di `<meta>`** selain header (`onHeadersReceived` tak andal untuk `file://` ⇒ produksi berpotensi tanpa CSP), policy jadi `'self'` murni + `object-src`/`base-uri`/`form-action`/`frame-src` `'none'`; (6) **`will-navigate` dikunci ke satu URL** (dulu semua `file://` — bisa memuat HTML lokal attacker *dengan preload bridge*); (7) **opsi dialog pindah ke main process** — renderer kini hanya menyebut `kind`, sebelumnya bisa mengarahkan `defaultPath` ke `~/.ssh` untuk menjebak user mengotorisasi path sensitif; (8) **`writeTempFile` dibatasi `*.csv`**; (9) **toolchain `duckdb` (node-gyp→tar, sumber semua temuan `npm audit`) tak lagi dipaketkan**; (10) **`localforage` + `electron-store` dihapus** — terdaftar tapi tak pernah di-import (§2/§16 dikoreksi). Dokumen baru `SECURITY.md` (threat model + checklist publikasi). Typecheck renderer & electron bersih, 17 unit test lolos. |
 | 1.9.0 | 2026-07-14 | **Streaming parse — fix out-of-memory pada raw data besar (§32):** pipeline parse tidak lagi mematerialisasi CSV/baris enriched di JS heap. CSV diimpor jadi tabel DuckDB (`importCsv`), enrichment berjalan **per-chunk** (~2 juta nilai), hasil di-stage via temp-CSV + `read_csv` (`stageRows`, ~8× lebih cepat dari INSERT parameterized), lalu dedup/merge antar-file + pewarisan eNodeB→cell dipindah ke **SQL** (`buildCellMergeSql`/`buildEnodebMergeSql`, `arg_max` struct + `FILTER` — semantik identik dgn combine JS lama, diverifikasi integration test vs engine asli). Cache per-file dibatasi `CACHE_MAX_VALUES` (file besar tak di-cache). `resetDb`: `SET memory_limit` (~½ RAM) + `temp_directory` (spill; DB tetap `:memory:`, non-persisten). `main.ts`: heap V8 main process dinaikkan (`v8.setFlagsFromString --max-old-space-size`, ½ RAM clamp 4–16 GB). Hasil ukur (300k baris × 60 counter, 170 MB): parse 52 dtk, heap JS puncak <600 MB (selesai bahkan dgn heap dibatasi 768 MB) vs pipeline lama yang butuh beberapa GB dan crash OOM. **UI:** dark mode kini default (`data-theme="dark"` di `index.html` + store `theme: "dark"`; toggle Light tetap ada di Header). |
 | 1.0.0 | 2026-06-05 | Port awal dari `cr-monitoring-web` v1.3.1. Engine: DuckDB menggantikan AlaSQL + Papa Parse. Komunikasi: Electron IPC menggantikan Web Worker. Alur dua-fase (Generate → Calculate). `autoQuoteFormula` untuk formula compatibility. |
@@ -650,6 +651,10 @@ untuk semua mode chart (Timeline & Day Compare).
   (1/2/5 × 10ⁿ) via `niceDomain()` agar tick terbaca. Berguna untuk KPI nilai rapat (mis.
   availability 98–99% → domain `[98, 100]`, bukan garis datar di skala 0–100).
 - **0-based**: `[0, "auto"]` (perilaku lama).
+- **(v1.11.0) Dikecualikan saat mark = Bar** (§35): panel Timeline bertipe Bar selalu 0-based
+  walau toggle di Auto-fit, karena bar mengkodekan nilai lewat **panjang dari baseline** —
+  baseline terpotong membuat 98% vs 99% terlihat seperti selisih 10×. Panel menampilkan
+  penanda `Y: 0-based` agar override ini tidak terbaca sebagai toggle rusak.
 - Unit `%` di-clamp agar batas bawah tak < 0; `allowDataOverflow` dipasang agar domain dihormati.
 - Helper: `yDomainOf(fit, unit, ...series)` + `niceDomain(min, max)`. State `yFit` lokal di `KPIChart`
   (global antar panel, reset tiap sesi — belum dipersist).
@@ -1366,3 +1371,56 @@ merge SQL:   CREATE TABLE cell_counters AS WITH g AS (GROUP BY key:
 - **Keamanan:** nama kolom tetap lewat `quoteIdent` di union/merge/staging DDL; nilai lewat CSV
   escape RFC 4180 (`stageCsvVal`) — tidak ada interpolasi nilai ke SQL. Path CSV tetap digerbangi
   `assertAuthorizedPath` (§31).
+
+---
+
+## 35. Jenis Chart pada Timeline B/A — Line / Bar / Area (v1.11.0)
+
+**File:** `src/components/KPIChart.tsx` (`ChartType`, `ChartTypeSelect`, `TimelineChart`, `KPIChart`).
+
+Chart **Timeline** (§23 — garis agregat dengan framing Before/After) sebelumnya selalu berupa
+garis. Kini tiap panel punya dropdown **Line / Bar / Area** di header, di sebelah pemilih KPI.
+
+- **Cakupan:** hanya mode **Timeline**. **Day Compare (§20) tetap line-only** — mode itu
+  menggambar satu seri per hari terpilih, dan bar akan memecah band tiap jam menjadi N batang
+  tipis yang tak terbaca.
+- **Penyimpanan:** state lokal komponen `types: Record<panelId, ChartType>` di `KPIChart`,
+  se-lifetime dengan `sizes` (§22) & `yFit` (§19) — **session-local, tidak dipersist**, dan
+  **store tidak tersentuh** (`chartPanels` tetap `{ id, kpiId }`).
+- Recharts `LineChart` → **`ComposedChart`** hanya di `TimelineChart`; `DayCompareChart` tetap
+  `LineChart`. Seluruh anak elemen lama (`CartesianGrid`/`XAxis`/`YAxis`/`Tooltip`/`ReferenceArea`)
+  bekerja tanpa perubahan.
+
+### Dua cara pewarnaan B/A — konsekuensi geometri mark
+
+Pewarnaan periode (§23) memakai **gradient stroke horizontal** yang bekerja **hanya karena garis
+adalah satu path yang membentang persis `domMin..domMax`**, sehingga offset `objectBoundingBox`
+selaras dengan sumbu waktu.
+
+| Mark | Mekanisme warna |
+|------|-----------------|
+| **Line / Area** | gradient stroke lama (Area + `fill` gradient yang sama, `fillOpacity 0.1`) |
+| **Bar** | **`<Cell>` flat per titik** via `colorAt(t)` — chartA/chartB/netral |
+
+`<Bar>` adalah satu `<rect>` per titik: gradient yang sama akan dipadatkan ke dalam **tiap bar
+masing-masing** sehingga semua bar keluar sebagai pelangi mini yang identik dan framing B/A hilang.
+`colorAt` juga lebih literal — satu bar, satu periode.
+
+### Spesifikasi mark
+
+- Bar: `maxBarSize={24}` + `radius={[4,4,0,0]}` (ujung membulat, alas rata di baseline).
+  Lebar bar **tak perlu di-set manual**: walau XAxis `type="number"`, Recharts mengisi
+  `categoricalDomain` untuk sumbu kategorikal bertipe number, sehingga band size diambil dari
+  jarak antar-titik data yang sebenarnya. Data padat → bar menipis dengan wajar.
+- Area: fill ~10% opacity (wash, bukan blok pekat). Line: tetap 2px.
+
+### Batasan yang disengaja
+
+**Bar + Auto-fit dimatikan** (lihat §19). Konsekuensinya: untuk KPI ber-rentang sempit
+(availability 98–99%), bar dari nol akan tampak **rata semua** — itu rendering yang jujur, bukan
+bug. Bar cocok untuk KPI bervolume (counter mentah mode auto-KPI §26, PRB, jumlah attempt);
+untuk KPI rasio pilih Line/Area. Pemilihan per-panel memang disediakan untuk itu.
+
+> Verifikasi: dirender di harness sementara (tiga tipe, data hourly 5 hari) — pewarnaan periode,
+> lebar/celah bar, ujung membulat, dan baseline nol terkonfirmasi; console bersih. Typecheck
+> renderer + electron bersih, 71 test lolos, `vite build` sukses.
