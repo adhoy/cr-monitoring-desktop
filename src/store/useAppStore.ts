@@ -31,6 +31,12 @@ interface DateRange {
 interface ChartPanel {
   id: string;
   kpiId: string;
+  /**
+   * Optional second KPI plotted on a right-hand Y axis (Timeline mode only).
+   * Null/absent = single-series panel, which keeps the Before/After gradient
+   * colouring. See §36 — a second series takes the colour channel over.
+   */
+  kpiId2?: string | null;
 }
 type AppState = "empty" | "parsing" | "ready" | "calculating" | "results" | "error";
 type ViewMode = "table" | "chart" | "split";
@@ -164,6 +170,8 @@ interface Store {
   addPanel: () => Promise<void>;
   removePanel: (id: string) => void;
   updatePanel: (id: string, kpiId: string) => Promise<void>;
+  /** Set/clear a panel's secondary (right-axis) KPI; null clears it. */
+  updatePanelKpi2: (id: string, kpiId2: string | null) => Promise<void>;
   log: (level: LogEntry["level"], message: string) => void;
 }
 
@@ -682,6 +690,12 @@ export const useAppStore = create<Store>((set, get) => ({
     if (get().chartMode === "timeline") await refreshTimeline(get, set);
     else if (get().chartMode === "dayCompare") await refreshDayCompare(get, set);
   },
+
+  updatePanelKpi2: async (id, kpiId2) => {
+    set((s) => ({ chartPanels: s.chartPanels.map((p) => (p.id === id ? { ...p, kpiId2 } : p)) }));
+    // Day Compare ignores the second KPI, so only the timeline needs refetching.
+    if (get().chartMode === "timeline") await refreshTimeline(get, set);
+  },
 }));
 
 /* ------------------------------------------------------------------ */
@@ -720,7 +734,10 @@ async function refreshTimeline(get: GetFn, set: SetFn) {
   const s = get();
   const range = dtWindow(s.timelineRange.start, s.timelineRange.end);
   if (!range) return;
-  const panelKpiIds = Array.from(new Set(s.chartPanels.map((p) => p.kpiId)));
+  // Both slots: a dual-axis panel needs its right-axis KPI fetched too.
+  const panelKpiIds = Array.from(
+    new Set(s.chartPanels.flatMap((p) => (p.kpiId2 ? [p.kpiId, p.kpiId2] : [p.kpiId])))
+  );
   const kpis = s.formulas.filter((f) => panelKpiIds.includes(f.kpi_id));
   if (!kpis.length) {
     set({ timelineDataMap: {} });

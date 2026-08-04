@@ -72,14 +72,25 @@ const fmtTsFull = (ts: number) => {
 /** Sanitise a KPI name into a safe default filename stem. */
 const safeName = (s: string) => s.replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "") || "chart";
 
-/** Timeline data → CSV: one row per hour (Datetime, value). */
-function timelineCsv(data: TimelineData): string {
+/**
+ * Timeline data → CSV: one row per hour (Datetime, value[, value2]). A dual-axis
+ * panel exports both KPIs as separate columns, joined on the timestamp — the
+ * axes are only a display concern, the rows are the same instants.
+ */
+function timelineCsv(data: TimelineData, data2?: TimelineData): string {
+  const colName = (d: TimelineData) => (d.unit ? `${d.name} (${d.unit})` : d.name);
   const series = data.datasets[0];
-  const valueCol = data.unit ? `${data.name} (${data.unit})` : data.name;
-  const header = ["Datetime", valueCol].map(csvEsc).join(",");
+  const by2 = new Map<number, number | null>();
+  data2?.labels.forEach((t, i) => by2.set(t, data2.datasets[0]?.data[i] ?? null));
+  const header = ["Datetime", colName(data), ...(data2 ? [colName(data2)] : [])].map(csvEsc).join(",");
   const rows = data.labels.map((t, i) => {
     const v = series?.data[i];
-    return [fmtTsFull(t), v == null ? "" : v].map(csvEsc).join(",");
+    const cells: (string | number)[] = [fmtTsFull(t), v == null ? "" : v];
+    if (data2) {
+      const v2 = by2.get(t);
+      cells.push(v2 == null ? "" : v2);
+    }
+    return cells.map(csvEsc).join(",");
   });
   return [header, ...rows].join("\n") + "\n";
 }
@@ -311,6 +322,15 @@ function StatPill({ label, value, color, bold }: { label: string; value: string;
   );
 }
 
+/** Legend swatch: identifies which series a header control belongs to. */
+function SeriesDot({ color }: { color: string }) {
+  return (
+    <span
+      style={{ width: "8px", height: "8px", borderRadius: "50%", background: color, flexShrink: 0 }}
+    />
+  );
+}
+
 const avg = (arr?: (number | null)[]) => {
   const v = (arr ?? []).filter((x): x is number => x != null);
   return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
@@ -453,32 +473,44 @@ function ChartTypeSelect({ value, onChange }: { value: ChartType; onChange: (t: 
   );
 }
 
-/* ── TimelineChart (aggregate trend, B/A-coloured mark) ──────
- * One aggregate series over the whole timeline range, drawn as a line, bar or
- * area (`type`). Its colour switches by the sidebar's Before / After windows:
- * chartA inside Before, chartB inside After, neutral elsewhere. Faint tint bands
- * + a boundary marker reinforce the periods.
+/* ── TimelineChart (aggregate trend, one or two KPIs) ────────
+ * Draws one aggregate series (`data`) — and optionally a second KPI (`data2`) on
+ * a right-hand Y axis — as a line, bar or area each. The two modes colour the
+ * chart differently, because there is only one colour channel and they need it
+ * for different jobs:
  *
- * The colour is applied two different ways, because the mark's geometry decides
- * what a gradient means. Line and area are ONE path spanning exactly
- * domMin..domMax, so an `objectBoundingBox` gradient with hard stops at the
- * window edges paints them correctly. Bars are one <rect> per point, and that
- * same gradient would be squeezed into each bar individually — every bar would
- * come out an identical mini-rainbow. Bars therefore get a flat per-point <Cell>
- * fill from `colorAt`, which is also more literal: one bar, one period. */
+ *   SINGLE (data2 absent): colour encodes the PERIOD. chartA inside the sidebar's
+ *     Before window, chartB inside After, neutral elsewhere — a horizontal
+ *     gradient stroke whose hard stops sit at the window edges (§23).
+ *   DUAL (data2 present): colour encodes the KPI — chartA for the left-axis KPI,
+ *     chartB for the right-axis one. The period framing survives only as the
+ *     background bands, which turn NEUTRAL grey so blue/amber unambiguously mean
+ *     "KPI 1 / KPI 2" and never get read as "Before / After" (§36).
+ *
+ * Within single mode the colour is applied two different ways, because the mark's
+ * geometry decides what a gradient means. Line and area are ONE path spanning
+ * exactly domMin..domMax, so an `objectBoundingBox` gradient paints them
+ * correctly. Bars are one <rect> per point, and that same gradient would be
+ * squeezed into each bar individually — every bar would come out an identical
+ * mini-rainbow. Bars therefore get a flat per-point <Cell> fill from `colorAt`. */
 function TimelineChart({
   data,
+  data2,
   rc,
   yFit,
   type,
+  type2,
   beforeWin,
   afterWin,
   daily,
 }: {
   data: TimelineData;
+  /** Second KPI, drawn against a right-hand axis. Absent = single-series panel. */
+  data2?: TimelineData;
   rc: ResolvedColors;
   yFit: boolean;
   type: ChartType;
+  type2: ChartType;
   beforeWin: TimeWindow | null;
   afterWin: TimeWindow | null;
   /** Daily granularity: x-axis ticks/tooltip show dates (1 point per day). */
@@ -487,11 +519,29 @@ function TimelineChart({
   const gradId = "tl-" + useId().replace(/[:]/g, "");
   const fmtX = daily ? fmtDay : fmtTs;
   const series = data.datasets[0]; // single aggregate series
-  const chartData = data.labels.map((t, i) => ({ t, value: series?.data[i] ?? null }));
+  const series2 = data2?.datasets[0];
+  const dual = !!data2;
+
+  // Both KPIs come from the same chartTimeline call over the same range, so their
+  // labels normally match — but merge on ts rather than assume it, so a KPI with
+  // gaps can't shift the other one's points.
+  const chartData = useMemo(() => {
+    const m = new Map<number, { t: number; value: number | null; value2: number | null }>();
+    data.labels.forEach((t, i) => m.set(t, { t, value: series?.data[i] ?? null, value2: null }));
+    data2?.labels.forEach((t, i) => {
+      const row = m.get(t) ?? { t, value: null, value2: null };
+      row.value2 = series2?.data[i] ?? null;
+      m.set(t, row);
+    });
+    return [...m.values()].sort((a, b) => a.t - b.t);
+  }, [data, data2, series, series2]);
+
   // A bar encodes magnitude by its length from the baseline, so a zoomed Y axis
   // would make it lie (98% vs 99% rendered as a 10x difference). Bars always sit
-  // on zero regardless of the Auto-fit toggle; line/area still honour it.
+  // on zero regardless of the Auto-fit toggle; line/area still honour it. Each
+  // axis decides independently — a bar on the right can't force the left to zero.
   const yDomain = yDomainOf(type === "bar" ? false : yFit, data.unit, series?.data);
+  const yDomain2 = yDomainOf(type2 === "bar" ? false : yFit, data2?.unit ?? "", series2?.data);
 
   // Clamp the Before/After windows to the visible time domain.
   const domMin = data.labels.length ? data.labels[0] : 0;
@@ -525,6 +575,44 @@ function TimelineChart({
   const inBand = (band: [number, number] | null, t: number) => !!band && t >= band[0] && t <= band[1];
   const colorAt = (t: number) => (inBand(bBand, t) ? rc.chartA : inBand(aBand, t) ? rc.chartB : NEUTRAL);
 
+  // Units keyed by series name, so the shared tooltip can suffix each row with
+  // the right unit (a dual panel mixes e.g. "%" and "GB").
+  const unitOf: Record<string, string> = { [data.name]: data.unit };
+  if (data2) unitOf[data2.name] = data2.unit;
+
+  /** One series' mark. `flat` = dual mode (colour means KPI, so no gradient). */
+  const renderMark = (
+    key: "value" | "value2",
+    mk: ChartType,
+    axisId: "left" | "right",
+    name: string,
+    flat?: string
+  ) => {
+    const paint = flat ?? `url(#${gradId})`;
+    const common = { yAxisId: axisId, dataKey: key, name, isAnimationActive: false as const };
+    if (mk === "bar") {
+      return (
+        <Bar {...common} maxBarSize={BAR_MAX_W} radius={[4, 4, 0, 0]} fill={flat}>
+          {/* Single mode only: per-point period colour (see the header comment). */}
+          {!flat && chartData.map((d) => <Cell key={d.t} fill={colorAt(d.t)} />)}
+        </Bar>
+      );
+    }
+    const strokeProps = {
+      type: "monotone" as const,
+      stroke: paint,
+      strokeWidth: 2,
+      dot: false as const,
+      activeDot: { r: 4, stroke: rc.text, fill: rc.surface },
+      connectNulls: false,
+    };
+    return mk === "area" ? (
+      <Area {...common} {...strokeProps} fill={paint} fillOpacity={0.1} />
+    ) : (
+      <Line {...common} {...strokeProps} />
+    );
+  };
+
   return (
     <ResponsiveContainer width="100%" height="100%">
       <ComposedChart data={chartData} margin={{ top: 16, right: 12, left: 0, bottom: 8 }}>
@@ -547,64 +635,66 @@ function TimelineChart({
           minTickGap={28}
         />
         <YAxis
+          yAxisId="left"
           domain={yDomain}
           allowDataOverflow
-          tick={{ fontSize: 10, fontFamily: f.mono, fill: rc.textMuted }}
-          stroke={rc.border}
+          tick={{ fontSize: 10, fontFamily: f.mono, fill: dual ? rc.chartA : rc.textMuted }}
+          stroke={dual ? rc.chartA : rc.border}
           tickFormatter={(v: number) => (data.unit === "%" ? `${v.toFixed(1)}%` : v.toFixed(1))}
           width={52}
         />
+        {/* Right axis exists only in dual mode; tinted to match its own series so
+            a reader can tell at a glance which scale a mark is measured against. */}
+        {dual && data2 && (
+          <YAxis
+            yAxisId="right"
+            orientation="right"
+            domain={yDomain2}
+            allowDataOverflow
+            tick={{ fontSize: 10, fontFamily: f.mono, fill: rc.chartB }}
+            stroke={rc.chartB}
+            tickFormatter={(v: number) => (data2.unit === "%" ? `${v.toFixed(1)}%` : v.toFixed(1))}
+            width={52}
+          />
+        )}
         <Tooltip
           contentStyle={{ background: rc.surface, border: `1px solid ${rc.border}`, borderRadius: 8, fontSize: 11, fontFamily: f.mono }}
           labelStyle={{ color: rc.text }}
           labelFormatter={(t) => fmtX(Number(t))}
-          formatter={(v) => {
+          formatter={(v, name) => {
             const num = typeof v === "number" ? v : Number(v);
-            return [Number.isFinite(num) ? `${num.toFixed(2)}${unitSuffix(data.unit)}` : "—", data.name];
+            const label = String(name);
+            const u = unitOf[label] ?? data.unit;
+            return [Number.isFinite(num) ? `${num.toFixed(2)}${unitSuffix(u)}` : "—", label];
           }}
         />
-        {/* Faint B/A tint bands (declared before the line so they sit behind) */}
-        {bBand && <ReferenceArea x1={bBand[0]} x2={bBand[1]} fill={rc.chartA} fillOpacity={0.08} stroke="none" />}
-        {aBand && <ReferenceArea x1={aBand[0]} x2={aBand[1]} fill={rc.chartB} fillOpacity={0.08} stroke="none" />}
-        {type === "bar" ? (
-          <Bar
-            dataKey="value"
-            name={data.name}
-            maxBarSize={BAR_MAX_W}
-            radius={[4, 4, 0, 0]}
-            isAnimationActive={false}
-          >
-            {chartData.map((d) => (
-              <Cell key={d.t} fill={colorAt(d.t)} />
-            ))}
-          </Bar>
-        ) : type === "area" ? (
-          <Area
-            type="monotone"
-            dataKey="value"
-            name={data.name}
-            stroke={`url(#${gradId})`}
-            strokeWidth={2}
-            fill={`url(#${gradId})`}
-            fillOpacity={0.1}
-            dot={false}
-            activeDot={{ r: 4, stroke: rc.text, fill: rc.surface }}
-            connectNulls={false}
-            isAnimationActive={false}
-          />
-        ) : (
-          <Line
-            type="monotone"
-            dataKey="value"
-            name={data.name}
-            stroke={`url(#${gradId})`}
-            strokeWidth={2}
-            dot={false}
-            activeDot={{ r: 4, stroke: rc.text, fill: rc.surface }}
-            connectNulls={false}
-            isAnimationActive={false}
+        {/* Faint period bands (declared before the marks so they sit behind). In
+            dual mode they go neutral — blue/amber now mean KPI 1 / KPI 2, and
+            tinting the bands those same colours would re-assert "Before/After". */}
+        {bBand && (
+          <ReferenceArea
+            yAxisId="left"
+            x1={bBand[0]}
+            x2={bBand[1]}
+            fill={dual ? NEUTRAL : rc.chartA}
+            fillOpacity={dual ? 0.05 : 0.08}
+            stroke="none"
+            label={dual ? { value: "BEFORE", position: "insideTopLeft", fill: rc.textMuted, fontSize: 9 } : undefined}
           />
         )}
+        {aBand && (
+          <ReferenceArea
+            yAxisId="left"
+            x1={aBand[0]}
+            x2={aBand[1]}
+            fill={dual ? NEUTRAL : rc.chartB}
+            fillOpacity={dual ? 0.05 : 0.08}
+            stroke="none"
+            label={dual ? { value: "AFTER", position: "insideTopLeft", fill: rc.textMuted, fontSize: 9 } : undefined}
+          />
+        )}
+        {renderMark("value", type, "left", data.name, dual ? rc.chartA : undefined)}
+        {dual && data2 && renderMark("value2", type2, "right", data2.name, rc.chartB)}
       </ComposedChart>
     </ResponsiveContainer>
   );
@@ -673,10 +763,12 @@ function DayCompareChart({ data, rc, yFit }: { data: DayCompareData; rc: Resolve
 function ChartPanel({
   id,
   kpiId,
+  kpiId2,
   canClose,
   rc,
   yFit,
   chartType,
+  chartType2,
   onChartType,
   cols,
   size,
@@ -685,17 +777,19 @@ function ChartPanel({
 }: {
   id: string;
   kpiId: string;
+  kpiId2?: string | null;
   canClose: boolean;
   rc: ResolvedColors;
   yFit: boolean;
   chartType: ChartType;
-  onChartType: (id: string, t: ChartType) => void;
+  chartType2: ChartType;
+  onChartType: (id: string, t: ChartType, slot: 1 | 2) => void;
   cols: 1 | 2;
   size?: PanelSize;
   onResize: (id: string, w: number, h: number) => void;
   onResetSize: (id: string) => void;
 }) {
-  const { formulas, selKPIs, chartMode, displayOverlay, timelineDataMap, dayCompareDataMap, beforeRange, afterRange, granularity, updatePanel, removePanel } =
+  const { formulas, selKPIs, chartMode, displayOverlay, timelineDataMap, dayCompareDataMap, beforeRange, afterRange, granularity, updatePanel, updatePanelKpi2, removePanel } =
     useAppStore();
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -747,9 +841,19 @@ function ChartPanel({
   // Only offer the currently selected KPIs (plus this panel's own value, so the
   // control never goes blank if its KPI was just deselected).
   const kpiOptions = formulas.filter((fm) => selKPIs.includes(fm.kpi_id) || fm.kpi_id === kpiId);
+  // Slot 2 must not offer the KPI already on the left axis — the same KPI twice
+  // is two identical curves on two scales, which is only ever confusing.
+  const kpiOptions2 = formulas.filter(
+    (fm) => (selKPIs.includes(fm.kpi_id) || fm.kpi_id === kpiId2) && fm.kpi_id !== kpiId
+  );
   const seriesData = displayOverlay[kpiId];
   const timelineData = timelineDataMap[kpiId];
   const dayCompareData = dayCompareDataMap[kpiId];
+  // Dual axis is a Timeline-only affordance (Day Compare already spends its
+  // colour channel on one series per selected day).
+  const dual = chartMode === "timeline" && !!kpiId2 && kpiId2 !== kpiId;
+  const timelineData2 = dual && kpiId2 ? timelineDataMap[kpiId2] : undefined;
+  const seriesData2 = dual && kpiId2 ? displayOverlay[kpiId2] : undefined;
 
   const bAvg = avg(seriesData?.beforeData);
   const aAvg = avg(seriesData?.afterData);
@@ -760,6 +864,17 @@ function ChartPanel({
     if (v == null) return "—";
     const s = v > 0 ? "+" : "";
     return unit === "%" ? `${s}${v.toFixed(3)}pp` : `${s}${v.toFixed(2)}`;
+  };
+
+  // Same Before→After delta for the right-axis KPI, formatted with its own unit.
+  const bAvg2 = avg(seriesData2?.beforeData);
+  const aAvg2 = avg(seriesData2?.afterData);
+  const diff2 = bAvg2 != null && aAvg2 != null ? aAvg2 - bAvg2 : null;
+  const unit2 = seriesData2?.unit ?? timelineData2?.unit ?? "";
+  const fmtD2 = (v: number | null) => {
+    if (v == null) return "—";
+    const s = v > 0 ? "+" : "";
+    return unit2 === "%" ? `${s}${v.toFixed(3)}pp` : `${s}${v.toFixed(2)}`;
   };
 
   const noData =
@@ -775,7 +890,7 @@ function ChartPanel({
         ? dayCompareCsv(dayCompareData)
         : null
       : timelineData
-        ? timelineCsv(timelineData)
+        ? timelineCsv(timelineData, dual ? timelineData2 : undefined)
         : null;
     if (!csv) return;
     const baseName = (isDay ? dayCompareData?.name : timelineData?.name) ?? "chart";
@@ -817,38 +932,84 @@ function ChartPanel({
           flexWrap: "wrap",
         }}
       >
-        <select
-          value={kpiId}
-          onChange={(e) => updatePanel(id, e.target.value)}
-          style={{
-            fontFamily: f.sans,
-            fontSize: sz.sm,
-            color: c.text,
-            background: c.surface2,
-            border: `1px solid ${c.border}`,
-            borderRadius: r.md,
-            padding: "4px 8px",
-            cursor: "pointer",
-            outline: "none",
-          }}
-        >
-          {kpiOptions.map((fm) => (
-            <option key={fm.kpi_id} value={fm.kpi_id}>
-              {fm.display_name}
-            </option>
-          ))}
-        </select>
+        {/* Slot 1 (left axis). In dual mode the swatch is this panel's legend —
+            two series must never be identified by colour alone, and putting the
+            key here instead of inside the chart costs no plot height. */}
+        <div style={{ display: "flex", alignItems: "center", gap: sp.xs }}>
+          {dual && <SeriesDot color={rc.chartA} />}
+          <select
+            value={kpiId}
+            onChange={(e) => updatePanel(id, e.target.value)}
+            title={dual ? "Left-axis KPI" : undefined}
+            style={{
+              fontFamily: f.sans,
+              fontSize: sz.sm,
+              color: c.text,
+              background: c.surface2,
+              border: `1px solid ${c.border}`,
+              borderRadius: r.md,
+              padding: "4px 8px",
+              cursor: "pointer",
+              outline: "none",
+            }}
+          >
+            {kpiOptions.map((fm) => (
+              <option key={fm.kpi_id} value={fm.kpi_id}>
+                {fm.display_name}
+              </option>
+            ))}
+          </select>
+          {/* Mark type applies to the Timeline chart only — see KPIChart. */}
+          {chartMode === "timeline" && (
+            <ChartTypeSelect value={chartType} onChange={(t) => onChartType(id, t, 1)} />
+          )}
+        </div>
 
-        {/* Mark type applies to the Timeline (B/A) chart only — see KPIChart. */}
+        {/* Slot 2 (right axis) — Timeline only. "none" collapses back to a
+            single-series panel and restores the Before/After colouring. */}
         {chartMode === "timeline" && (
-          <ChartTypeSelect value={chartType} onChange={(t) => onChartType(id, t)} />
+          <div style={{ display: "flex", alignItems: "center", gap: sp.xs }}>
+            {dual && <SeriesDot color={rc.chartB} />}
+            <select
+              value={kpiId2 ?? ""}
+              onChange={(e) => updatePanelKpi2(id, e.target.value || null)}
+              title="Second KPI, plotted against a right-hand Y axis"
+              style={{
+                fontFamily: f.sans,
+                fontSize: sz.sm,
+                color: dual ? c.text : c.textMuted,
+                background: c.surface2,
+                border: `1px solid ${c.border}`,
+                borderRadius: r.md,
+                padding: "4px 8px",
+                cursor: "pointer",
+                outline: "none",
+              }}
+            >
+              <option value="">＋ 2nd KPI (right axis)</option>
+              {kpiOptions2.map((fm) => (
+                <option key={fm.kpi_id} value={fm.kpi_id}>
+                  {fm.display_name}
+                </option>
+              ))}
+            </select>
+            {dual && <ChartTypeSelect value={chartType2} onChange={(t) => onChartType(id, t, 2)} />}
+          </div>
         )}
 
-        {chartMode === "timeline" && seriesData && (
+        {/* Single: the full Before/After/Δ trio. Dual: one Δ per KPI, since six
+            pills would crowd out everything else in the header. */}
+        {chartMode === "timeline" && seriesData && !dual && (
           <div style={{ display: "flex", gap: sp.xs, alignItems: "center", flexWrap: "wrap" }}>
             <StatPill label="Before" value={fmtV(bAvg)} color={rc.chartA} />
             <StatPill label="After" value={fmtV(aAvg)} color={rc.chartB} />
             <StatPill label="Δ" value={fmtD(diff)} bold color={diff == null ? c.ntrl : diff > 0 ? c.pos : c.neg} />
+          </div>
+        )}
+        {chartMode === "timeline" && dual && (
+          <div style={{ display: "flex", gap: sp.xs, alignItems: "center", flexWrap: "wrap" }}>
+            {seriesData && <StatPill label="Δ₁" value={fmtD(diff)} bold color={rc.chartA} />}
+            {seriesData2 && <StatPill label="Δ₂" value={fmtD2(diff2)} bold color={rc.chartB} />}
           </div>
         )}
         {chartMode === "timeline" && timelineData?.labels.length ? (
@@ -858,12 +1019,16 @@ function ChartPanel({
         ) : null}
         {/* The Auto-fit toggle is deliberately ignored for bars; say so, or it
             just looks like the toggle is broken on this panel. */}
-        {chartMode === "timeline" && chartType === "bar" && yFit ? (
+        {chartMode === "timeline" && yFit && (chartType === "bar" || (dual && chartType2 === "bar")) ? (
           <span
             style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}
-            title="Bars encode value by length, so this panel's Y axis stays at zero even with Auto-fit on."
+            title="Bars encode value by length, so a bar series' axis stays at zero even with Auto-fit on."
           >
-            Y: 0-based
+            {dual && chartType === "bar" && chartType2 === "bar"
+              ? "Y: 0-based (both)"
+              : dual
+                ? `Y: 0-based (${chartType === "bar" ? "left" : "right"})`
+                : "Y: 0-based"}
           </span>
         ) : null}
         {chartMode === "dayCompare" && dayCompareData?.datasets.length ? (
@@ -946,9 +1111,11 @@ function ChartPanel({
         ) : timelineData ? (
           <TimelineChart
             data={timelineData}
+            data2={dual ? timelineData2 : undefined}
             rc={rc}
             yFit={yFit}
             type={chartType}
+            type2={chartType2}
             beforeWin={beforeWin}
             afterWin={afterWin}
             daily={granularity === "daily"}
@@ -990,11 +1157,14 @@ export function KPIChart() {
   const [cols, setCols] = useState<1 | 2>(1);
   // Per-panel size overrides (session-local), keyed by panel id.
   const [sizes, setSizes] = useState<Record<string, PanelSize>>({});
-  // Per-panel Timeline mark type (session-local, same lifetime as `sizes`).
-  // Day Compare stays line-only: it draws one series per selected day, and bars
-  // would split each hour's band across N days into unreadable slivers.
+  // Per-panel Timeline mark type (session-local, same lifetime as `sizes`), keyed
+  // per axis slot so a dual panel can mix e.g. bars on the right with a line on
+  // the left. Day Compare stays line-only: it draws one series per selected day,
+  // and bars would split each hour's band across N days into unreadable slivers.
   const [types, setTypes] = useState<Record<string, ChartType>>({});
-  const handleChartType = (id: string, t: ChartType) => setTypes((s) => ({ ...s, [id]: t }));
+  const typeKey = (id: string, slot: 1 | 2) => (slot === 1 ? id : `${id}#2`);
+  const handleChartType = (id: string, t: ChartType, slot: 1 | 2) =>
+    setTypes((s) => ({ ...s, [typeKey(id, slot)]: t }));
   const handleResize = (id: string, w: number, h: number) => setSizes((s) => ({ ...s, [id]: { w, h } }));
   const handleResetSize = (id: string) =>
     setSizes((s) => {
@@ -1070,10 +1240,12 @@ export function KPIChart() {
             key={panel.id}
             id={panel.id}
             kpiId={panel.kpiId}
+            kpiId2={panel.kpiId2}
             canClose={chartPanels.length > 1}
             rc={rc}
             yFit={yFit}
-            chartType={types[panel.id] ?? "line"}
+            chartType={types[typeKey(panel.id, 1)] ?? "line"}
+            chartType2={types[typeKey(panel.id, 2)] ?? "bar"}
             onChartType={handleChartType}
             cols={cols}
             size={sizes[panel.id]}
