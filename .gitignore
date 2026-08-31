@@ -23,3 +23,7 @@ docs/raw/
 
 # Local working screenshots (not documentation)
 docs/img/error_1.png
+
+# Mirror of CLAUDE.md for non-Claude agent tooling — kept local to avoid
+# maintaining two copies of the PRD in git (they drift the moment one is edited).
+AGENTS.md
