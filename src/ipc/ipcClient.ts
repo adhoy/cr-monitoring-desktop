@@ -14,6 +14,8 @@ import type {
   ClusterRollup,
   FileDialogKind,
   SaveDialogKind,
+  ExportLevel,
+  AggOp,
 } from '@/types'
 
 type ProgressFn = (progress: number, label: string) => void
@@ -73,6 +75,14 @@ export interface ExportRawParams {
   busyHourKpi?: KpiFormula | null
   /** KPI formulas (Formula file loaded) → one column per KPI ahead of counters. */
   kpis?: KpiFormula[]
+  /** Roll-up level (§43): one row per entity per hour, or per cluster per hour. */
+  level?: ExportLevel
+  /**
+   * Counter → aggregation operator for the cluster roll-up, mirroring the
+   * operator each auto-KPI uses in the sidebar (§26). Only read at
+   * `level === 'cluster'`; anything missing falls back to SUM.
+   */
+  counterAgg?: Record<string, AggOp>
 }
 
 export interface ExportRawResult {

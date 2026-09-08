@@ -1,5 +1,5 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.15.0
+**Version**: 1.16.0
 **Last Updated**: 2026-09-08
 **Parent Project**: `cr-monitoring-web` (browser version)
 
@@ -374,6 +374,7 @@ Aturan:
 | `resolveCell(row, lower, neName)` | Resolve Cell dari compound string atau kolom terpisah (fallback) |
 | `autoQuoteFormula(formula, cols)` | Convert formula AlaSQL → DuckDB, auto-quote nama kolom spesial |
 | `isSafeQuotedFormula(quoted)` | (v1.7.3) Validasi formula ter-quote: hanya `ALLOWED_FUNCS` + aritmetika; gagal → KPI jadi `NULL` (§29) |
+| `safeExportLevel(v)` / `safeAgg(v)` / `aggExpr(op, col)` | (v1.16.0) Enum level export + operator agregasi counter → SQL; fallback `entity`/`SUM`. Seperti `safeRollup`, **bukan** perluasan `ALLOWED_FUNCS` (§43) |
 | `safeRollup(v)` / `rollupExpr(r, col)` | (v1.14.0) Enum roll-up cluster → `median`/`quantile_cont` atas alias internal `kN`; **bukan** perluasan `ALLOWED_FUNCS` (§41) |
 | `splitByRollup` / `memberCte` / `rollupSelectExprs` | (v1.14.0) Pisahkan KPI volume (tetap weighted) dari KPI distribusi; bangun CTE per-cell + select list lapis luar (§41) |
 | `quoteIdent(name)` | (v1.8.2) Quote identifier SQL (nama kolom/tabel) dengan menggandakan `"` di dalamnya — cegah injeksi via nama kolom header CSV; dipakai di `createTable` + `selectList` export (§31) |
@@ -397,7 +398,7 @@ Aturan:
 | `handleChartOverlay(event, req)` | IPC handler `kpi:chartOverlay` — re-compute overlay per cluster |
 | `handleChartTimeline(event, req)` | IPC handler `kpi:chartTimeline` — garis agregat per-jam; (v1.7.0) daily → 1 titik/hari (Normal/Busy Hour) (§28) |
 | `handleChartDayCompare(event, req)` | IPC handler `kpi:chartDayCompare` — reuse `aggregateHour` per hari, lipat ke sumbu 0–23 (§20) |
-| `handleExportRaw(event, req)` | IPC handler `kpi:exportRaw` — stream baris enriched (per jam) + `Cluster_1..N` + (v1.8.0) kolom KPI per formula (di depan counter, `GROUP BY ALL`, allowlist §29) + counter → CSV via `fs.createWriteStream` (chunk 2000 baris, emit `kpi:exportProgress`) (§27) |
+| `handleExportRaw(event, req)` | IPC handler `kpi:exportRaw` — (v1.16.0) `level='cluster'` menggulung ke satu baris per cluster per jam, counter memakai operator KPI (`safeAgg`/`aggExpr`, §43); default: stream baris enriched (per jam) + `Cluster_1..N` + (v1.8.0) kolom KPI per formula (di depan counter, `GROUP BY ALL`, allowlist §29) + counter → CSV via `fs.createWriteStream` (chunk 2000 baris, emit `kpi:exportProgress`) (§27) |
 | `registerDuckDBHandlers()` | Register semua `ipcMain.handle` (dipanggil dari `main.ts`) |
 
 ### Module State (persisten antar IPC call)
@@ -599,6 +600,7 @@ Sebelum build, siapkan:
 
 | Versi | Tanggal | Perubahan |
 |-------|---------|-----------|
+| 1.16.0 | 2026-09-08 | **Export Raw level cluster (§43):** halaman Export Raw dapat pilihan **Level** — `Per Cell`/`Per eNodeB` (perilaku lama) atau **`Per Cluster`**, yang menggulung baris entity jadi **satu baris per cluster per jam**. Counter di-agregasi memakai **operator yang dipilih user di panel KPI** (§26: AVG/SUM/MAX/MIN per counter), jadi angka yang keluar sama dengan KPI yang sedang dilihat; counter tanpa operator KPI (mode Formula file) di-**SUM**, karena total adalah satu-satunya roll-up yang tetap bisa dihitung ulang di hilir — rasio dari SUM pembilang ÷ SUM penyebut masih rasio yang benar, dari rata-rata bukan. Kolom KPI (bila Formula file dimuat) memakai **ekspresi yang sama** seperti sebelumnya, hanya kini di atas grup sungguhan ⇒ nilai cluster ter-bobot (`SUM(a)/SUM(b)`), bukan rata-rata rasio per-cell (kekeliruan §39 satu tingkat di bawah). Kolom identitas per-entity dan blok posisional `Cluster_1..N` (§37) diganti `Date · Hour · Cluster · Cell_Count` — **`Cell_Count` wajib ada**: cluster-jam yang teragregasi dari 3 cell terbaca identik dengan yang dari 20 tanpa itu (argumen yang sama dengan badge `n` §41). Pengelompokan mengikuti jalur agregasi KPI, termasuk **JOIN multi-cluster** (cell milik 2 cluster ikut di keduanya) dan bucket **`outside cluster`** (§21) yang muncul sebagai barisnya sendiri. Busy hour (§27/§28) tetap orthogonal. **Keamanan:** operator datang per-counter dari renderer ⇒ divalidasi enum `safeAgg` (fallback SUM) dan hanya dipakai lewat `aggExpr`; kunci map hanya **dicari**, tak pernah membentuk SQL; `level` lewat `safeExportLevel`. `ALLOWED_FUNCS` **tidak** ditambah. 7 integration test baru (`electron/clusterLevelExport.itest.ts`) + 8 unit test; 111 unit test & 28 integration test lolos. |
 | 1.15.0 | 2026-09-08 | **Tab Trend — chart tanpa framing Before/After (§42):** header mendapat tab keempat **Trend** di antara `Chart` dan `Split`. Isinya permukaan chart yang **sama persis** — Timeline/Day Compare, Line/Bar/Area (§35), dual axis (§36), toggle Y-axis (§19), 1/2 kolom + resize kartu (§22), filter cluster, export CSV — hanya tanpa **anotasi Before/After**: pita periode + label `BEFORE`/`AFTER` hilang, pewarnaan gradient per-periode diganti satu warna datar (`chartA`), dan pill **Before/After/Δ** (juga `Δ₁`/`Δ₂` mode dual) tidak dirender. Untuk dipakai saat chart-nya dibaca sebagai deret waktu apa adanya — screenshot ke laporan, atau KPI yang tak sedang dikomparasi — di mana framing B/A justru mengklaim sesuatu yang tidak dimaksud. **Berbagi `chartPanels`/`chartMode`/`timelineRange` dengan tab Chart secara sengaja**: keduanya beda hanya pada apa yang dianotasi, jadi susunan panel yang dibangun di satu tab adalah yang diinginkan saat pindah ke satu lagi — dan tak ada query IPC tambahan (`timelineDataMap` yang sama dipakai ulang). Implementasi = satu prop `plain` yang mengalir `KPIChart → ChartPanel → TimelineChart`; **tab Chart tidak berubah sama sekali**. Day Compare identik di kedua tab (mode itu memang tak pernah punya pita maupun pill). Backend/IPC/store data tak tersentuh — hanya `ViewMode` yang bertambah satu nilai. |
 | 1.14.0 | 2026-09-01 | **Nilai cluster: Median / P10 / P90 antar-cell (§41):** section Scope dapat toggle **Cluster value** — `Weighted` (perilaku lama, satu `SUM(a)/SUM(b)` dikumpulkan atas seluruh cell-jam) atau **Median / P10 / P90**, yang menghitung KPI **per cell dulu** lalu mengambil statistik distribusinya antar-cell. Alasannya terukur pada engine asli: pada cluster berisi satu cell bervolume besar, angka weighted adalah nilai cell itu memakai nama cluster (`2.70`) sementara median menggambarkan cell tipikal (`50.0`). Populasi = **antar-cell per window** (satu nilai per cell untuk seluruh window), bukan antar cell-jam. **KPI volume tetap weighted** — "payload cell median" tak menjawab apa pun; `isVolumeKpi` menebaknya dari nama/unit (traffic, payload, volume, erlang, byte, GB…) dan tiap KPI punya chip di sidebar untuk mengoreksi tebakan itu (Σ = weighted). Berlaku **hanya di scope cluster** — di scope cell barisnya memang sudah anggota itu sendiri. **StatPill dan garis Timeline ikut** roll-up yang sama, kalau tidak §39 lahir kembali dalam bentuk baru; **busy hour tetap weighted** karena "jam puncak jaringan" adalah pertanyaan tentang total. Tabel menampilkan `n` (jumlah cell di populasi, Before → After bila beda) — median atas 4 cell dan atas 400 terbaca identik tanpa itu. **Keamanan tidak melar:** `median`/`quantile_cont` dibangkitkan dari enum tervalidasi (`safeRollup`) atas alias internal `kN`, sementara formula user tetap lewat `autoQuoteFormula` + `isSafeQuotedFormula` — `ALLOWED_FUNCS` **tidak** ditambah. 10 integration test baru (`electron/clusterRollup.itest.ts`) + 19 unit test; 103 unit test & 21 integration test lolos. Chip P10/P90 **sadar-arah** — P10 selalu ekor bawah, tapi sisi yang buruk berbalik mengikuti `direction`, jadi bacaannya dieja per KPI (`P10 · worst` untuk CSSR, `P90 · worst` untuk Drop Rate); diam untuk median dan untuk auto-KPI yang arahnya cuma default. |
 | 1.13.2 | 2026-08-31 | **Picker file ingat folder terakhir (§40):** dialog Windows kini terbuka di folder tempat file terakhir dipilih, bukan selalu di default OS. Memori disimpan **per peran** (`counter`/`cellList`/`formula`) dengan fallback ke folder terakhir mana pun, jadi Cell List yang baru pertama kali dipilih tetap mendarat di sebelah counter CSV. Dipersist ke JSON kecil di `app.getPath('userData')` sehingga bertahan lintas restart — pengecualian "default OS" hanya berlaku di **launch pertama**, bukan tiap launch. Folder yang sudah tak ada (share ter-unmount) diabaikan. State-nya **wajib** di main process: §33.7 memindahkan opsi dialog ke main justru karena renderer yang bisa mengarahkan `defaultPath` dapat memarkir picker di folder `.ssh`; semua direktori di sini diturunkan dari path yang **sudah** dipilih user lewat dialog native. Hanya path direktori yang ditulis — tak ada data counter/config, jadi §2 tetap berlaku. 7 integration test baru (`electron/dialogDir.itest.ts`), termasuk simulasi restart sungguhan via `vi.resetModules()`. |
@@ -908,6 +910,10 @@ RawExportPage (pilih source cell/enodeb + day range)
                          emit kpi:exportProgress { progress, rowsWritten })
   ← ExportRawResult { rowCount, columns, filePath }
 ```
+
+> **(v1.16.0)** Section **Level** menambah opsi **Per Cluster** — satu baris per cluster per jam,
+> counter di-agregasi memakai operator yang dipilih di panel KPI. Lihat **§43**; kolom di bawah
+> ini adalah bentuk **Per Cell / Per eNodeB** (default, tak berubah).
 
 **Kolom export:**
 - **Cell:** `Date`, `Hour` (0–23), `CellName`, `eNodeB_ID`, `NE_Name`, `CI`, lalu `Cluster_1..Cluster_N`,
@@ -1289,7 +1295,7 @@ ada yang berbunyi.
 
 `electron/security.ts` mengumpulkan **semua** primitif sanitasi main process — `sqlStr`,
 `quoteIdent`, `autoQuoteFormula`, `isSafeQuotedFormula`/`ALLOWED_FUNCS`, `finiteNum`/`safeWin`/
-`safeScope`, `csvEsc`, `safeCsvName`. Modul ini **wajib tetap murni** (tanpa import `electron`,
+`safeScope`, `csvEsc`, `safeCsvName`, `safeExportLevel`/`safeAgg`/`aggExpr`. Modul ini **wajib tetap murni** (tanpa import `electron`,
 tanpa I/O) supaya bisa diuji tanpa runtime Electron — dan itu pula yang membuat CI bisa menjaganya
 tanpa DuckDB.
 
@@ -1794,6 +1800,93 @@ maupun pill, jadi kedua tab identik di sana), dan seluruh backend/IPC/store data
 > tetap; Trend + Bar single = bar seragam `chartA`; dan tab Chart yang sama
 > **terbukti tak berubah**. Console bersih; typecheck renderer + electron bersih,
 > 103 unit test lolos.
+
+---
+
+## 43. Export Raw Level Cluster — Agregasi Mengikuti Operator KPI (v1.16.0)
+
+**File:** `electron/security.ts` (`ExportLevel`/`safeExportLevel`, `AggOp`/`safeAgg`/`aggExpr`),
+`electron/duckdb-handler.ts` (`handleExportRaw`), `src/types/index.ts` (`ExportLevel`),
+`src/ipc/ipcClient.ts` (`ExportRawParams.level`/`counterAgg`),
+`src/components/RawExportPage.tsx` (`Segmented`, section **Level**), test:
+`electron/clusterLevelExport.itest.ts` + `electron/security.test.ts`.
+
+Export Raw (§27) selalu menulis **satu baris per cell (atau eNodeB) per jam**. Untuk analisis
+di level cluster, user harus mem-pivot sendiri di Excel — dan pivot itu tak tahu operator mana
+yang benar untuk tiap counter. Section **Level** menambah pilihan kedua:
+
+| Level | Baris |
+|-------|-------|
+| **Per Cell / Per eNodeB** (default) | perilaku lama persis |
+| **Per Cluster** | **satu baris per cluster per jam** |
+
+### Agregasi counter = operator di panel KPI
+
+Ini inti fiturnya. Di mode Raw-only (§26) tiap counter sudah punya operator yang dipilih user
+(`AVG`/`SUM`/`MAX`/`MIN`) lewat dropdown di daftar KPI sidebar. Operator **itu** yang dipakai
+menggulung counter ke level cluster, sehingga angka di CSV sama dengan KPI yang sedang
+ditampilkan aplikasi — bukan tafsiran lain.
+
+Counter yang **tidak** punya operator KPI (mis. saat Formula file dimuat, yang KPI-nya berupa
+ekspresi, bukan operator per-counter) di-**SUM**. Bukan pilihan sembarang: total adalah
+satu-satunya roll-up yang tetap **bisa dihitung ulang di hilir** — rasio yang dibangun dari
+SUM pembilang dibagi SUM penyebut masih rasio yang benar, sedangkan dari nilai yang sudah
+dirata-rata tidak bisa dipulihkan. Panel menampilkan rekap operator yang akan dipakai
+(`AVG ×4 · SUM ×2`) supaya keputusan itu terlihat sebelum export, bukan ditemukan sesudahnya.
+
+### Kolom
+
+```
+Date · Hour · Cluster · Cell_Count · [kolom KPI] · [counter…]
+```
+
+- Kolom identitas per-entity dan blok posisional `Cluster_1..N` (§37) **hilang** — barisnya
+  sendiri sudah cluster; tak ada yang tersisa untuk ditempatkan di kolom-kolom itu.
+- **`Cell_Count` wajib ada** (`eNodeB_Count` bila sumbernya file eNodeB). Cluster-jam yang
+  teragregasi dari 3 cell terbaca **identik** dengan yang dari 20 tanpa angka itu — argumen
+  yang sama persis dengan badge `n` pada tabel roll-up (§41).
+- **Kolom KPI** (bila Formula file dimuat) memakai **ekspresi yang sama** seperti sebelumnya;
+  yang berubah hanya grupnya. Di level entity `GROUP BY ALL` menghasilkan grup satu-baris
+  sehingga `SUM(a)/SUM(b)` terdegenerasi ke nilai baris itu; di level cluster grup itu berisi
+  seluruh cell-jam, jadi hasilnya **nilai cluster ter-bobot** — bukan rata-rata rasio per-cell,
+  yaitu kekeliruan §39 satu tingkat di bawah.
+
+### Pengelompokan mengikuti jalur agregasi KPI
+
+Cluster-nya ditentukan seperti `buildCtx(scope='cluster')`, termasuk **JOIN multi-cluster**
+(§21) sehingga cell milik dua cluster ikut menyumbang di **keduanya**, dan bucket
+`outside cluster` yang muncul sebagai barisnya sendiri. Ia **tidak** bisa memanggil `buildCtx`
+langsung: fungsi itu memilih tabel dari state hasil parse, sementara export harus menghormati
+**Data Source** yang dipilih user di halaman ini.
+
+Busy hour (§27/§28) tetap **orthogonal** — filternya menyentuh `ts`, jadi "Busy hour only"
+di level cluster berarti satu baris per cluster per hari pada jam puncak jaringan.
+
+### Keamanan
+
+Operator datang **per counter dari renderer**, jadi ia adalah sink SQL satu tingkat di bawah
+kolom formula (§29) dan diperlakukan sama dengan enum roll-up §41:
+
+- `safeAgg` membatasinya ke empat nilai (fallback **SUM**), `aggExpr` memvalidasi ulang saat
+  membangun ekspresi, dan `safeExportLevel` menggerbangi `level`.
+- **Kunci** map counter hanya **dicari** (`aggMap.get(col)` atas daftar counter tepercaya dari
+  `state`), tak pernah dipakai membentuk identifier — nama kolom tetap lewat `quoteIdent` (§31).
+- Map dibangun lewat `Object.entries` sehingga key warisan (`__proto__`) tak pernah masuk.
+- `ALLOWED_FUNCS` **tidak** ditambah: `AVG`/`SUM`/`MAX`/`MIN` memang sudah ada di sana, dan
+  jalur ini tak memberi formula user kemampuan baru apa pun.
+
+> **Verifikasi:** `electron/clusterLevelExport.itest.ts` (7 test, engine DuckDB asli lewat
+> handler IPC sungguhan, CSV hasilnya dibaca balik). Fixture-nya sengaja timpang (att 100 vs
+> 900 di satu cluster) supaya dua kegagalan diam tak bisa lolos: **negative control** pertama
+> menuntut `att` terbaca `500` dengan `AVG` dan `1000` tanpa `counterAgg` — mematikan `aggOf`
+> membuatnya gagal persis begitu; kedua menuntut CSSR ter-bobot `54` dan **bukan** rata-rata
+> rasio per-cell `70` — menambahkan `memberCol` ke `GROUP BY` menggagalkan 6 dari 7 test.
+> Ikut dipatok: operator tak dikenal (`"MEDIAN(x); COPY … --"`, `'avg'` huruf kecil) mendarat
+> di SUM tanpa file `pwn.csv` tercipta; `level` tak dikenal mendarat di export per-entity yang
+> tak berubah; dan cell multi-cluster terhitung di kedua barisnya. UI dikemudikan lewat DOM di
+> harness sementara: rekap operator `AVG ×4 · SUM ×2` cocok dengan panel KPI, dan mengganti
+> Data Source ke eNodeB mengubah label jadi `Per eNodeB` + `eNodeB_Count`. Jalankan
+> `npm run test:integration` (§34).
 
 ---
 

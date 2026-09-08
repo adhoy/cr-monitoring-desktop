@@ -55,6 +55,14 @@ export type RangeMode = "manual" | "auto";
 /** Aggregation operator for auto-generated (no-formula-file) KPIs. */
 export type AggOp = "SUM" | "AVG" | "MAX" | "MIN";
 
+/**
+ * Raw-export roll-up level (§43).
+ * `entity`  — one row per cell (or eNodeB) per hour: the historical export.
+ * `cluster` — those rows grouped into one row per cluster per hour, each counter
+ *             aggregated with the operator its KPI uses in the sidebar.
+ */
+export type ExportLevel = "entity" | "cluster";
+
 /** A KPI formula definition (KPI_FORMULAS). */
 export interface KpiFormula {
   /** Stable id used as the React key / chart key. Defaults to kpi_name. */

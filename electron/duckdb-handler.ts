@@ -16,9 +16,13 @@ import {
   safeScope,
   safeRollup,
   rollupExpr,
+  safeExportLevel,
+  safeAgg,
+  aggExpr,
   csvEsc,
   type ScopeFilter,
   type ClusterRollup,
+  type AggOp,
 } from './security'
 
 /* ------------------------------------------------------------------ */
@@ -2035,6 +2039,13 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   // (Formula file) optional; when present, one KPI column per formula is
   // emitted ahead of the counter columns.
   kpis?: KpiFormula[]
+  // (§43) 'cluster' rolls the per-entity rows up to one row per cluster per
+  // hour; absent/'entity' keeps the historical per-cell / per-eNodeB shape.
+  level?: 'entity' | 'cluster'
+  // (§43) counter → aggregation operator for the cluster roll-up, mirroring the
+  // operator each auto-KPI uses in the sidebar. Values are validated by
+  // `safeAgg`; keys are only ever *looked up*, never used to build SQL.
+  counterAgg?: Record<string, string>
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
@@ -2049,6 +2060,37 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   const counters = useCell ? state.cellTableCounters : state.enodebTableCounters
   const nCl = state.maxClusterCols || 1
   const clusterMap = useCell ? state.cellClusterMap : state.enodebClusterMap
+
+  // (§43) Cluster level: one row per cluster per hour instead of one per entity.
+  const level = safeExportLevel(req.level)
+  const byCluster = level === 'cluster'
+  // Counter → operator, taken from the operator each auto-KPI already uses in the
+  // sidebar (§26) so the exported number matches the KPI the user is looking at.
+  // Built through Object.entries + safeAgg: inherited keys never enter the map,
+  // and no value reaches SQL unvalidated.
+  const aggMap = new Map<string, AggOp>()
+  for (const [col, op] of Object.entries(req.counterAgg ?? {})) aggMap.set(col, safeAgg(op))
+  const aggOf = (col: string) => aggMap.get(col) ?? 'SUM'
+
+  /**
+   * Where a cluster-level row comes from. Mirrors `buildCtx(scope='cluster')`, so
+   * the export groups cells exactly the way the KPI table does — including the
+   * multi-cluster JOIN, where a cell belonging to two clusters contributes to
+   * both rows, and the `outside cluster` bucket (§21), which shows up as its own
+   * cluster row. It cannot reuse `buildCtx` directly: that resolves the table
+   * from the parsed state, while this must honour the export's Data Source.
+   */
+  const cctx =
+    !useCell
+      ? { from: 'enodeb_counters', tsCol: 'ts', clusterCol: 'entity_cluster', memberCol: 'entity_enodeb' }
+      : state.hasMultiCluster
+        ? {
+            from: 'cell_counters co JOIN cell_clusters cc ON co.enodeb_id = cc.enodeb_id AND co.cell_id = cc.cell_id',
+            tsCol: 'co.ts',
+            clusterCol: 'cc.cluster',
+            memberCol: 'co.entity_cell',
+          }
+        : { from: 'cell_counters', tsCol: 'ts', clusterCol: 'entity_cluster', memberCol: 'entity_cell' }
 
   // KPI columns (Formula file loaded): validated exactly like kpi:query — a
   // formula that fails the allowlist becomes NULL (empty column), never raw SQL.
@@ -2084,20 +2126,29 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   }
   const kpiHeaders = kpis.map((k) => k.display_name || k.kpi_id)
 
-  const metaHeaders = useCell
-    ? ['Date', 'Hour', 'CellName', 'eNodeB_ID', 'NE_Name', 'CI']
-    : ['Date', 'Hour', 'eNodeB_ID', 'NE_Name']
-  const clusterHeaders = Array.from({ length: nCl }, (_, i) => `Cluster_${i + 1}`)
+  // Cluster level replaces the per-entity identity columns (and the positional
+  // Cluster_1..N block, §37) with the cluster itself plus the size of the group
+  // behind it — a cluster-hour aggregated over 3 of its 20 cells reads exactly
+  // like one aggregated over all 20 without that count (the same argument as the
+  // table's `n` badge, §41).
+  const countHeader = useCell ? 'Cell_Count' : 'eNodeB_Count'
+  const metaHeaders = byCluster
+    ? ['Date', 'Hour', 'Cluster', countHeader]
+    : useCell
+      ? ['Date', 'Hour', 'CellName', 'eNodeB_ID', 'NE_Name', 'CI']
+      : ['Date', 'Hour', 'eNodeB_ID', 'NE_Name']
+  const clusterHeaders = byCluster ? [] : Array.from({ length: nCl }, (_, i) => `Cluster_${i + 1}`)
   const header = [...metaHeaders, ...clusterHeaders, ...kpiHeaders, ...counters]
 
   const baseCols = useCell ? ['ts', 'cell_name', 'enodeb_id', 'enodeb_name', 'cell_id'] : ['ts', 'enodeb_id', 'ne_name']
   const table = useCell ? 'cell_counters' : 'enodeb_counters'
   const selectList = [...baseCols, ...counters].map(quoteIdent).join(', ')
+  const tsCol = byCluster ? cctx.tsCol : 'ts'
 
   // Busy-hour export: restrict to each day's network busy hour (global per day,
   // MAX of the reference KPI over the matching table). An empty list means no
   // busy hour found in range → export nothing (NOT every row).
-  let tsClause = `ts >= ${req.startTs} AND ts < ${req.endTs}`
+  let tsClause = `${tsCol} >= ${req.startTs} AND ${tsCol} < ${req.endTs}`
   if (req.busyHour && req.busyHourKpi) {
     const busyTs = await busyHoursForWindow(
       c,
@@ -2107,14 +2158,35 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
       req.busyHourKpi,
       { startTs: req.startTs, endTs: req.endTs }
     )
-    tsClause += busyTs.length ? ` AND ts IN (${busyTs.join(',')})` : ' AND 1 = 0'
+    tsClause += busyTs.length ? ` AND ${tsCol} IN (${busyTs.join(',')})` : ' AND 1 = 0'
   }
-  // With KPI columns the aggregate formulas need a group per output row; rows
-  // are unique per entity+hour (deduped at parse), so GROUP BY ALL yields
-  // single-row groups and the KPI aggregates evaluate per row.
-  const sql = kpiExprs.length
-    ? `SELECT ${selectList}, ${kpiExprs.join(', ')} FROM ${table} WHERE ${tsClause} GROUP BY ALL ORDER BY ts`
-    : `SELECT ${selectList} FROM ${table} WHERE ${tsClause} ORDER BY ts`
+  // Cluster level: the SAME KPI expressions, evaluated over a real group this
+  // time — `SUM(a)/SUM(b)` over every cell-hour in the cluster-hour, which is
+  // the weighted cluster value the table shows. Counters get the operator the
+  // user picked for that counter's KPI (SUM otherwise), and the member count is
+  // CAST to DOUBLE like every other aggregate here: a BIGINT aggregate combined
+  // with ORDER BY crashes this duckdb binding outright.
+  //
+  // Entity level: rows are already unique per entity+hour (deduped at parse), so
+  // GROUP BY ALL yields single-row groups and each KPI aggregate degenerates to
+  // that row's own value.
+  let sql: string
+  if (byCluster) {
+    const parts = [
+      `${cctx.clusterCol} AS "__cl"`,
+      `${cctx.tsCol} AS "__ts"`,
+      `CAST(count(DISTINCT ${cctx.memberCol}) AS DOUBLE) AS "__n"`,
+      ...kpiExprs,
+      ...counters.map((col) => `${aggExpr(aggOf(col), quoteIdent(col))} AS ${quoteIdent(col)}`),
+    ]
+    sql =
+      `SELECT ${parts.join(', ')} FROM ${cctx.from} WHERE ${tsClause}` +
+      ` GROUP BY ${cctx.clusterCol}, ${cctx.tsCol} ORDER BY ${cctx.tsCol}, ${cctx.clusterCol}`
+  } else {
+    sql = kpiExprs.length
+      ? `SELECT ${selectList}, ${kpiExprs.join(', ')} FROM ${table} WHERE ${tsClause} GROUP BY ALL ORDER BY ts`
+      : `SELECT ${selectList} FROM ${table} WHERE ${tsClause} ORDER BY ts`
+  }
   const rows = await allP(c, sql)
 
   const total = rows.length
@@ -2127,19 +2199,27 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
     const CHUNK = 2000
     for (let i = 0; i < total; i++) {
       const row = rows[i]
-      const ts = Number(row.ts)
-      const key = useCell ? `${str(row.enodeb_id)}|${str(row.cell_id)}` : str(row.enodeb_id)
-      // Positional: cls[j] is the Cell List's Cluster_{j+1} for this entity.
-      const cls = clusterMap.get(key) ?? []
-      // A cell/eNodeB outside every defined cluster is flagged in *all* cluster
-      // columns as "Outside Cluster 1..N", so it is unmistakable in the export.
-      const isOutside = cls.length === 0 || (cls.length === 1 && cls[0] === OUTSIDE_CLUSTER)
-      const clusterVals = isOutside
-        ? Array.from({ length: nCl }, (_, j) => `Outside Cluster ${j + 1}`)
-        : Array.from({ length: nCl }, (_, j) => cls[j] ?? '')
-      const meta = useCell
-        ? [fmtDate(ts), d_hour(ts), row.cell_name, row.enodeb_id, row.enodeb_name, row.cell_id]
-        : [fmtDate(ts), d_hour(ts), row.enodeb_id, row.ne_name]
+      const ts = Number(byCluster ? row.__ts : row.ts)
+      let meta: unknown[]
+      let clusterVals: string[]
+      if (byCluster) {
+        const n = cleanNumber(row.__n)
+        meta = [fmtDate(ts), d_hour(ts), row.__cl, n == null ? '' : String(Math.round(n))]
+        clusterVals = []
+      } else {
+        const key = useCell ? `${str(row.enodeb_id)}|${str(row.cell_id)}` : str(row.enodeb_id)
+        // Positional: cls[j] is the Cell List's Cluster_{j+1} for this entity.
+        const cls = clusterMap.get(key) ?? []
+        // A cell/eNodeB outside every defined cluster is flagged in *all* cluster
+        // columns as "Outside Cluster 1..N", so it is unmistakable in the export.
+        const isOutside = cls.length === 0 || (cls.length === 1 && cls[0] === OUTSIDE_CLUSTER)
+        clusterVals = isOutside
+          ? Array.from({ length: nCl }, (_, j) => `Outside Cluster ${j + 1}`)
+          : Array.from({ length: nCl }, (_, j) => cls[j] ?? '')
+        meta = useCell
+          ? [fmtDate(ts), d_hour(ts), row.cell_name, row.enodeb_id, row.enodeb_name, row.cell_id]
+          : [fmtDate(ts), d_hour(ts), row.enodeb_id, row.ne_name]
+      }
       const kpiVals = kpis.map((_, j) => {
         const v = cleanNumber(row[kpiAlias(j)])
         return v == null ? '' : String(v)
@@ -2163,7 +2243,12 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   }
 
   emit(100, total)
-  log(logs, 'info', `Raw data export: ${total} rows × ${header.length} columns → ${req.filePath}`)
+  log(
+    logs,
+    'info',
+    `Raw data export (${byCluster ? 'per cluster' : useCell ? 'per cell' : 'per eNodeB'}): ` +
+      `${total} rows × ${header.length} columns → ${req.filePath}`
+  )
   return { rowCount: total, columns: header.length, filePath: req.filePath, logs }
 }
 
