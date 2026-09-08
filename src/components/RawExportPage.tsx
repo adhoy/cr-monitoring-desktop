@@ -283,7 +283,7 @@ export function RawExportPage() {
                 </div>
                 <div style={{ fontSize: sz.sm, color: c.textSub, lineHeight: 1.7 }}>
                   <span style={{ fontFamily: f.mono, color: c.text }}>
-                    Datetime · Hour · {source === "cell" ? "CellName · eNodeB_ID · CI" : "eNodeB_ID · NE_Name"} · Cluster_1…5
+                    Datetime · Hour · {source === "cell" ? "CellName · eNodeB_ID · NE_Name · CI" : "eNodeB_ID · NE_Name"} · Cluster_1…5
                   </span>
                   {formulaKpis.length > 0 && (
                     <>

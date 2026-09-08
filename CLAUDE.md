@@ -1,6 +1,6 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.12.0
-**Last Updated**: 2026-08-04
+**Version**: 1.15.0
+**Last Updated**: 2026-09-08
 **Parent Project**: `cr-monitoring-web` (browser version)
 
 ---
@@ -65,7 +65,7 @@ appState = "results"                         └─ PERF_TIMING event
 | Channel | Direction | Handler | Keterangan |
 |---------|-----------|---------|------------|
 | `app:getVersion` | renderer→main | `main.ts` | `app.getVersion()` — versi dari `package.json` (ditampilkan di modal Design System, no hardcode) |
-| `kpi:openFileDialog` | renderer→main | `main.ts` | Electron `dialog.showOpenDialog`; payload = **`kind`** (`counter`/`cellList`/`formula`), opsi dialog ditentukan main (§33) |
+| `kpi:openFileDialog` | renderer→main | `main.ts` | Electron `dialog.showOpenDialog`; payload = **`kind`** (`counter`/`cellList`/`formula`), opsi dialog ditentukan main (§33); dibuka di folder pilihan terakhir (§40) |
 | `kpi:openSaveDialog` | renderer→main | `main.ts` | Electron `dialog.showSaveDialog`; payload = **`kind`** (`rawExport`/`chartExport`) + `suggestedName` (di-sanitize jadi basename `*.csv`) (§33) |
 | `kpi:readTextFile` | renderer→main | `main.ts` | Baca teks dari path (config CSV) |
 | `kpi:writeTempFile` | renderer→main | `main.ts` | Tulis string ke file temp (demo) |
@@ -374,6 +374,8 @@ Aturan:
 | `resolveCell(row, lower, neName)` | Resolve Cell dari compound string atau kolom terpisah (fallback) |
 | `autoQuoteFormula(formula, cols)` | Convert formula AlaSQL → DuckDB, auto-quote nama kolom spesial |
 | `isSafeQuotedFormula(quoted)` | (v1.7.3) Validasi formula ter-quote: hanya `ALLOWED_FUNCS` + aritmetika; gagal → KPI jadi `NULL` (§29) |
+| `safeRollup(v)` / `rollupExpr(r, col)` | (v1.14.0) Enum roll-up cluster → `median`/`quantile_cont` atas alias internal `kN`; **bukan** perluasan `ALLOWED_FUNCS` (§41) |
+| `splitByRollup` / `memberCte` / `rollupSelectExprs` | (v1.14.0) Pisahkan KPI volume (tetap weighted) dari KPI distribusi; bangun CTE per-cell + select list lapis luar (§41) |
 | `quoteIdent(name)` | (v1.8.2) Quote identifier SQL (nama kolom/tabel) dengan menggandakan `"` di dalamnya — cegah injeksi via nama kolom header CSV; dipakai di `createTable` + `selectList` export (§31) |
 | `finiteNum` / `safeWin` / `safeScope` | (v1.7.3) Validasi input IPC (timestamp/scope) sebelum interpolasi SQL (§29) |
 | `buildCellListIndex(cellList)` | Build 4 Map lookup (byCompound, byCellId, byEnodebId, byNeName) |
@@ -381,9 +383,9 @@ Aturan:
 | `insertRows(c, table, columns, rows)` | Bulk INSERT parameterized — (v1.9.0) kini hanya untuk tabel kecil (`cell_clusters`); data besar lewat `stageRows` |
 | `buildCtx(scope, cluster)` | Resolusi `FROM`, `tsCol`, `clusterCol`, `entityCol` per scope |
 | `whereClause(ctx, win, cluster, scope, scopeSel)` | Build WHERE dengan window + filter |
-| `aggregateEntity(c, ..., tsFilter?)` | Agregasi per-entity untuk satu window (Before/After); `tsFilter` membatasi ke jam busy-hour (§28) |
-| `aggregateHour(c, ..., tsFilter?)` | Agregasi per-jam (global scope-wide) untuk overlay series; `tsFilter` opsional (§28) |
-| `aggregateGlobalWindow(c, ..., tsFilter?)` | (v1.7.0) Satu nilai scope-wide per KPI untuk window (GROUP BY nothing) — dipakai chart Timeline daily (§28) |
+| `aggregateEntity(c, ..., tsFilter?, rollup?)` | Agregasi per-entity untuk satu window (Before/After); `tsFilter` membatasi ke jam busy-hour (§28); (v1.14.0) `rollup` → dua level (per cell dulu) + `counts` populasi (§41) |
+| `aggregateHour(c, ..., tsFilter?, rollup?)` | Agregasi per-jam (global scope-wide) untuk overlay series; `tsFilter` opsional (§28); `rollup` = statistik antar-cell per jam (§41) |
+| `aggregateGlobalWindow(c, ..., tsFilter?, rollup?)` | (v1.7.0) Satu nilai scope-wide per KPI untuk window (GROUP BY nothing) — dipakai chart Timeline daily (§28) & StatPill (§39); `rollup` (§41) |
 | `busyHoursForWindow(c, ..., refKpi, win)` | (v1.7.0) Per hari lokal di `win`, argmax KPI acuan (global, MAX) → daftar `ts` peak/hari (§28) |
 | `buildOverlaySeries(c, ...)` | Combine Before + After per-jam → `OverlaySeriesMap` |
 | `buildClusterMap(c, scope)` | Entity → cluster mapping via DISTINCT query |
@@ -410,9 +412,11 @@ const state = {
   // PERTAMA, jadi export butuh daftar lengkap untuk kolom Cluster_1..N:
   cellTableCounters: string[],            // counter columns tabel cell_counters
   enodebTableCounters: string[],          // counter columns tabel enodeb_counters
-  cellClusterMap: Map<string, string[]>,  // `${enodeb_id}|${cell_id}` → semua cluster
-  enodebClusterMap: Map<string, string[]>,// `${enodeb_id}` → semua cluster
-  maxClusterCols: number,                 // jumlah kolom Cluster_N (clamp 1..5)
+  // (v1.12.1/§37) POSISIONAL: index i = kolom Cluster_{i+1} milik Cell List
+  // ('' bila kolom itu kosong), bukan daftar rapat.
+  cellClusterMap: Map<string, string[]>,  // `${enodeb_id}|${cell_id}` → slot cluster
+  enodebClusterMap: Map<string, string[]>,// `${enodeb_id}` → slot cluster
+  maxClusterCols: number,                 // jumlah kolom Cluster_N di Cell List (clamp 1..5)
 }
 ```
 
@@ -447,6 +451,8 @@ cellFiles: { name: string; filePath: string }[]
 | `parseFiles()` | — | **Baru** (Phase 1) — (v1.6.0) tanpa Formula file → `autoKpiFormulas` (§26) |
 | `calculate()` | — | **Baru** (Phase 2) |
 | `setKpiAgg(kpiId, agg)` | — | **Baru** (v1.6.0) — ganti operator AVG/SUM/MAX/MIN satu auto-KPI (§26) |
+| `setClusterRollup(v)` | — | **Baru** (v1.14.0) — Weighted/Median/P10/P90 untuk baris cluster; auto re-Calculate saat results (§41) |
+| `setKpiWeighted(kpiId, w)` | — | **Baru** (v1.14.0) — pin satu KPI ke total weighted (KPI volume) di bawah roll-up distribusi (§41) |
 | `setRawExportOpen(open)` | — | **Baru** (v1.6.0) — buka/tutup overlay Export Raw (§27) |
 | `setGranularity/setDailyMode/setBusyHourKpi` | — | **Baru** (v1.7.0) — toggle Hourly/Daily, Normal/Busy Hour, KPI acuan; auto re-Calculate saat results (§28) |
 | `loadDemo()` | Ada | **Diupdate** (tulis temp file, lalu parseFiles+calculate) |
@@ -480,7 +486,7 @@ await ipc.parse({ cellFilePaths: string[], ... }, onProgress)
 
 Methods:
 - `ipc.parse(params, onProgress?)` → `ParseResult`
-- `ipc.query(params, onProgress?)` → `QueryResult`
+- `ipc.query(params, onProgress?)` → `QueryResult` — (v1.14.0) payload dapat `clusterRollup` (§41); juga di `chartOverlay`/`chartTimeline`/`chartDayCompare`
 - `ipc.chartOverlay(params)` → `{ overlaySeries }`
 - `ipc.chartTimeline(params)` → `{ timelineData }`
 - `ipc.chartDayCompare(params)` → `{ dayCompareData }`
@@ -593,6 +599,12 @@ Sebelum build, siapkan:
 
 | Versi | Tanggal | Perubahan |
 |-------|---------|-----------|
+| 1.15.0 | 2026-09-08 | **Tab Trend — chart tanpa framing Before/After (§42):** header mendapat tab keempat **Trend** di antara `Chart` dan `Split`. Isinya permukaan chart yang **sama persis** — Timeline/Day Compare, Line/Bar/Area (§35), dual axis (§36), toggle Y-axis (§19), 1/2 kolom + resize kartu (§22), filter cluster, export CSV — hanya tanpa **anotasi Before/After**: pita periode + label `BEFORE`/`AFTER` hilang, pewarnaan gradient per-periode diganti satu warna datar (`chartA`), dan pill **Before/After/Δ** (juga `Δ₁`/`Δ₂` mode dual) tidak dirender. Untuk dipakai saat chart-nya dibaca sebagai deret waktu apa adanya — screenshot ke laporan, atau KPI yang tak sedang dikomparasi — di mana framing B/A justru mengklaim sesuatu yang tidak dimaksud. **Berbagi `chartPanels`/`chartMode`/`timelineRange` dengan tab Chart secara sengaja**: keduanya beda hanya pada apa yang dianotasi, jadi susunan panel yang dibangun di satu tab adalah yang diinginkan saat pindah ke satu lagi — dan tak ada query IPC tambahan (`timelineDataMap` yang sama dipakai ulang). Implementasi = satu prop `plain` yang mengalir `KPIChart → ChartPanel → TimelineChart`; **tab Chart tidak berubah sama sekali**. Day Compare identik di kedua tab (mode itu memang tak pernah punya pita maupun pill). Backend/IPC/store data tak tersentuh — hanya `ViewMode` yang bertambah satu nilai. |
+| 1.14.0 | 2026-09-01 | **Nilai cluster: Median / P10 / P90 antar-cell (§41):** section Scope dapat toggle **Cluster value** — `Weighted` (perilaku lama, satu `SUM(a)/SUM(b)` dikumpulkan atas seluruh cell-jam) atau **Median / P10 / P90**, yang menghitung KPI **per cell dulu** lalu mengambil statistik distribusinya antar-cell. Alasannya terukur pada engine asli: pada cluster berisi satu cell bervolume besar, angka weighted adalah nilai cell itu memakai nama cluster (`2.70`) sementara median menggambarkan cell tipikal (`50.0`). Populasi = **antar-cell per window** (satu nilai per cell untuk seluruh window), bukan antar cell-jam. **KPI volume tetap weighted** — "payload cell median" tak menjawab apa pun; `isVolumeKpi` menebaknya dari nama/unit (traffic, payload, volume, erlang, byte, GB…) dan tiap KPI punya chip di sidebar untuk mengoreksi tebakan itu (Σ = weighted). Berlaku **hanya di scope cluster** — di scope cell barisnya memang sudah anggota itu sendiri. **StatPill dan garis Timeline ikut** roll-up yang sama, kalau tidak §39 lahir kembali dalam bentuk baru; **busy hour tetap weighted** karena "jam puncak jaringan" adalah pertanyaan tentang total. Tabel menampilkan `n` (jumlah cell di populasi, Before → After bila beda) — median atas 4 cell dan atas 400 terbaca identik tanpa itu. **Keamanan tidak melar:** `median`/`quantile_cont` dibangkitkan dari enum tervalidasi (`safeRollup`) atas alias internal `kN`, sementara formula user tetap lewat `autoQuoteFormula` + `isSafeQuotedFormula` — `ALLOWED_FUNCS` **tidak** ditambah. 10 integration test baru (`electron/clusterRollup.itest.ts`) + 19 unit test; 103 unit test & 21 integration test lolos. Chip P10/P90 **sadar-arah** — P10 selalu ekor bawah, tapi sisi yang buruk berbalik mengikuti `direction`, jadi bacaannya dieja per KPI (`P10 · worst` untuk CSSR, `P90 · worst` untuk Drop Rate); diam untuk median dan untuk auto-KPI yang arahnya cuma default. |
+| 1.13.2 | 2026-08-31 | **Picker file ingat folder terakhir (§40):** dialog Windows kini terbuka di folder tempat file terakhir dipilih, bukan selalu di default OS. Memori disimpan **per peran** (`counter`/`cellList`/`formula`) dengan fallback ke folder terakhir mana pun, jadi Cell List yang baru pertama kali dipilih tetap mendarat di sebelah counter CSV. Dipersist ke JSON kecil di `app.getPath('userData')` sehingga bertahan lintas restart — pengecualian "default OS" hanya berlaku di **launch pertama**, bukan tiap launch. Folder yang sudah tak ada (share ter-unmount) diabaikan. State-nya **wajib** di main process: §33.7 memindahkan opsi dialog ke main justru karena renderer yang bisa mengarahkan `defaultPath` dapat memarkir picker di folder `.ssh`; semua direktori di sini diturunkan dari path yang **sudah** dipilih user lewat dialog native. Hanya path direktori yang ditulis — tak ada data counter/config, jadi §2 tetap berlaku. 7 integration test baru (`electron/dialogDir.itest.ts`), termasuk simulasi restart sungguhan via `vi.resetModules()`. |
+| 1.13.1 | 2026-08-31 | **Fix StatPill chart tak cocok dengan tabel (§39):** pill **Before/After/Δ** di header panel Timeline dulu adalah **rata-rata datar** titik per-jam (`avg(beforeData)` di `KPIChart`), sedangkan baris tabel memakai **agregat window** (`aggregateEntity`, satu `SUM(a)/SUM(b)` atas seluruh baris). Untuk KPI rasio kedua angka itu memang beda: rata-rata rasio per jam memberi bobot sama pada jam 10 paket dan jam 9000 paket. Terukur pada engine asli — data identik, window identik: tabel `91.0` vs pill `55.0`. Kini `buildOverlaySeries` ikut memanggil **`aggregateGlobalWindow`** (fungsi yang sudah ada sejak §28) dan mengembalikan `beforeAgg`/`afterAgg` di `OverlaySeries`; pill membacanya langsung, jadi **identik dengan baris tabel** — termasuk setelah ganti chip cluster (`kpi:chartOverlay`). **Garis chart tidak disentuh** — deret per-jam memang benar dan tetap apa adanya; hanya ringkasannya yang salah. Ikut diperbaiki: `kpi:chartOverlay` kini menerima `granularity`/`dailyMode`/`busyHourKpi`, karena tanpa itu ganti chip cluster di mode **Daily → Busy Hour** meringkas 24 jam sementara tabel menampilkan jam peak saja (negative control: `86.59` vs `130.77`). Helper `avg` di `KPIChart` dihapus (tak terpakai lagi). 3 integration test baru (`electron/pillAlignment.itest.ts`). |
+| 1.13.0 | 2026-08-31 | **Mode Auto untuk range Before + jam 24-jam (§38):** section Time Ranges dapat toggle **Manual / Auto**. Di Auto, window **Before diturunkan** dari After dengan menggeser mundur **N hari kalender** (default **7**, dapat diubah 1–365) — pilih After `30 Agu 2026 13:00 → 17:00`, Before otomatis jadi `23 Agu 2026 13:00 → 17:00`. Input Before jadi read-only + badge `auto −Nd`: satu sumber kebenaran, tak ada state yang saling bertentangan. Pergeseran memakai **aritmetika kalender** (`shiftDaysLocal`), bukan `ts − N×86.400.000`, supaya jam dinding yang dipilih user tidak melenceng saat melewati batas DST. **Picker waktu jadi `date` + `select` jam 00:00–23:00** menggantikan `datetime-local` — engine memang bekerja per-jam (`dtWindow` membulatkan ke bawah ke jam), dan `datetime-local` merender **AM/PM** di locale en-US. Peringatan baru saat window Before hasil turunan jatuh **sebelum** data ter-parse (offset panjang + dataset pendek); peringatan overlap B/A yang lama tetap berlaku. Store: `rangeMode`/`autoOffsetDays` + `setRangeMode`/`setAutoOffsetDays`; auto-populate pasca-parse menghormati mode. **Backend/IPC tidak berubah** — `calculate()` tetap mengirim dua window yang sama. |
+| 1.12.1 | 2026-08-31 | **Fix kolom `Cluster_2..5` Export Raw tergeser (§37):** kolom cluster Cell List diperlakukan **posisional**, bukan lagi dipadatkan jadi daftar rapat. Dulu `parseCellList` memindai `CLUSTER_KEYS` dan mem-`push` tiap nilai non-kosong, sehingga posisi kolom hilang: file ber-kolom `Cluster` + `Cluster 1..5` membuat `Cluster` merebut slot 0 dan **menggeser semua kolom bernomor satu ke kanan** (nilai `Cluster 2` keluar di `Cluster_3`, `3`→`4`, `4`→`5`, `Cluster 5` terpotong oleh clamp 5); `Cluster_2` yang kosong menggeser sisanya ke **kiri**; dan placeholder `NIL`/`-` terbaca sebagai nama cluster. Kini `clusterSlotMap` memetakan header → slot tetap (`Cluster_3` → slot 2; kolom tanpa nomor mengisi slot sisa) dan `CellListRow` membawa `clusterSlots` (`""` = kolom kosong) berdampingan dengan `clusters` (daftar rapat untuk **keanggotaan** — grouping/chip/filter **tidak berubah**). Slot mengalir ke main process via `buildCellListIndex` (`slotsBy*` + `slotCount`) → `ClusterContrib.slots` → `state.cellClusterMap`/`enodebClusterMap`, dan `maxClusterCols` kini = **jumlah kolom Cluster_N di Cell List** (clamp 1..5), bukan ukuran set terbesar. Verifikasi: integration test baru terhadap **engine DuckDB asli** lewat handler IPC sungguhan (`electron/clusterExport.itest.ts`, `npm run test:integration` — di luar `npm test`/CI karena butuh binding duckdb ter-compile, §34); negative control mereproduksi persis geseran lama. 9 unit test baru `configFiles.test.ts` (80 test lolos), typecheck renderer + electron bersih. |
 | 1.12.0 | 2026-08-04 | **Dual axis pada Timeline (§36):** panel Timeline bisa memplot **KPI kedua di sumbu Y kanan**, tiap KPI dengan jenis chart sendiri (§35) — mis. CSSR (%) garis di kiri + Payload (GB) bar di kanan. Store: `ChartPanel.kpiId2` + `updatePanelKpi2`; `refreshTimeline` mengambil kedua slot. **Backend/IPC tidak berubah** — `kpi:chartTimeline` memang sudah menerima daftar KPI. **Kanal warna berpindah makna saat dual**: warna jadi identitas KPI (chartA=kiri, chartB=kanan), sehingga pembeda pita Before/After pindah ke **kanal tekstur**: arsir **45° vs cerminnya 135°** + border garis putus + label teks — `--c-chartA/B` identik dengan `CHART_PALETTE[0]/[1]`, jadi pita berwarna akan membuat garis biru salah terbaca sebagai "periode Before". **Mode single tidak berubah sama sekali** (gradient B/A tetap). Tick sumbu diwarnai serinya; swatch di header jadi legend; tooltip menyuffiks unit per-KPI; export CSV jadi dua kolom di-join pada timestamp; bar memaksa 0-based hanya untuk sumbunya sendiri. Batasan yang didokumentasikan: perpotongan dua garis pada dua skala **tidak bermakna** — untuk ko-pergerakan yang sah pakai dua panel terpisah atau indeks ke basis bersama. |
 | 1.11.0 | 2026-08-04 | **Jenis chart pada Timeline B/A (§35):** panel Timeline kini bisa digambar sebagai **Line / Bar / Area** lewat dropdown di header panel (default Line, per-panel, session-local — store tak tersentuh). `LineChart` → `ComposedChart` di `TimelineChart` saja; Day Compare tetap line-only karena bar akan memecah band per jam jadi N batang tak terbaca. Pewarnaan periode B/A memakai **dua mekanisme** sesuai geometri mark: line/area tetap gradient stroke (satu path membentang `domMin..domMax`), sedangkan bar memakai `<Cell>` flat per titik (`colorAt`) — gradient yang sama akan dipadatkan ke dalam tiap `<rect>` dan membuat semua bar jadi pelangi mini identik. Mark: bar `maxBarSize 24` + ujung membulat 4px, area fill 10%. **Bar selalu 0-based** meski toggle Auto-fit menyala (§19) karena bar mengkodekan nilai lewat panjang dari baseline; panel memberi penanda `Y: 0-based`. **Dual-axis sengaja tidak ditambahkan** — dua skala Y pada satu chart adalah kesalahan viz yang dikenal; dua ukuran beda skala dipisah ke dua panel. |
 | 1.10.0 | 2026-07-27 | **Hardening distribusi (§33)** — audit menyeluruh menjelang publikasi. Dikonfirmasi app tidak punya client jaringan/server/`child_process`/`shell.openExternal`/`autoUpdater`/`eval`, dan allowlist formula (§29) tahan terhadap percobaan bypass (desync batas kutip vs escape `""` DuckDB, komentar `--`/`/* */`, dollar-quoting, escape string `e''`). Sepuluh perbaikan: (1) **Electron 31→43** (31 sudah EOL, Chromium 126 tanpa patch) + rebuild native DuckDB; (2) **signing installer** dikonfigurasi via env `CSC_LINK` + `npm run checksums` → `SHA256SUMS.txt` (`scripts/checksums.cjs`) selama sertifikat belum ada; (3) **`perMachine: true`** — install per-user di `%LOCALAPPDATA%` bisa ditulis malware tanpa elevasi, dan `app.asar`/`duckdb.node` dimuat tiap launch ⇒ slot persistensi; (4) **Google Fonts → `@fontsource` ter-bundle** (subset latin, 7 file/144 KB) — hapus callout per-peluncuran ke Google & ketergantungan internet; (5) **CSP di `<meta>`** selain header (`onHeadersReceived` tak andal untuk `file://` ⇒ produksi berpotensi tanpa CSP), policy jadi `'self'` murni + `object-src`/`base-uri`/`form-action`/`frame-src` `'none'`; (6) **`will-navigate` dikunci ke satu URL** (dulu semua `file://` — bisa memuat HTML lokal attacker *dengan preload bridge*); (7) **opsi dialog pindah ke main process** — renderer kini hanya menyebut `kind`, sebelumnya bisa mengarahkan `defaultPath` ke `~/.ssh` untuk menjebak user mengotorisasi path sensitif; (8) **`writeTempFile` dibatasi `*.csv`**; (9) **toolchain `duckdb` (node-gyp→tar, sumber semua temuan `npm audit`) tak lagi dipaketkan**; (10) **`localforage` + `electron-store` dihapus** — terdaftar tapi tak pernah di-import (§2/§16 dikoreksi). Dokumen baru `SECURITY.md` (threat model + checklist publikasi). Typecheck renderer & electron bersih, 17 unit test lolos. |
@@ -898,7 +910,7 @@ RawExportPage (pilih source cell/enodeb + day range)
 ```
 
 **Kolom export:**
-- **Cell:** `Date`, `Hour` (0–23), `CellName`, `eNodeB_ID`, `CI`, lalu `Cluster_1..Cluster_N`,
+- **Cell:** `Date`, `Hour` (0–23), `CellName`, `eNodeB_ID`, `NE_Name`, `CI`, lalu `Cluster_1..Cluster_N`,
   lalu **kolom KPI** (bila file Formula dimuat, v1.8.0 — lihat bawah), lalu semua counter
   (termasuk counter eNodeB yang **diwariskan** bila file eNodeB juga dimuat).
 - **eNodeB:** `Date`, `Hour`, `eNodeB_ID`, `NE_Name`, `Cluster_1..N`, lalu kolom KPI, lalu counter.
@@ -916,7 +928,9 @@ RawExportPage (pilih source cell/enodeb + day range)
   counter cell saat export eNodeB) juga → kolom kosong (bukan binder error yang menggagalkan
   seluruh export). `CAST AS DOUBLE` wajib: tanpa itu `COUNT(col)` + `GROUP BY ALL` + `ORDER BY`
   memicu crash native binding duckdb (0xC0000409, diverifikasi pada build ter-bundle).
-- `N = state.maxClusterCols` (clamp **1..5**). Entity di luar semua cluster (`outside cluster`, §21)
+- `N = state.maxClusterCols` (clamp **1..5**) = **jumlah kolom `Cluster_N` di Cell List** (v1.12.1).
+  Kolom bersifat **posisional**: `Cluster_3` di export = `Cluster_3` di Cell List, dan kolom yang
+  dikosongkan Cell List tetap kosong (§37). Entity di luar semua cluster (`outside cluster`, §21)
   → **semua** kolom Cluster diisi `Outside Cluster 1..N` (jelas terlihat di export).
 
 **Export Busy Hour (saat app dalam mode Daily → Busy Hour, §28):**
@@ -933,7 +947,8 @@ RawExportPage (pilih source cell/enodeb + day range)
 **Catatan:**
 - Sumber dipilih hanya bila kedua jenis file (cell + eNodeB) dimuat; selain itu otomatis.
 - `cell_counters` hanya menyimpan cluster **pertama**, jadi export memakai `state.cellClusterMap` /
-  `state.enodebClusterMap` (daftar **lengkap** cluster per entity) untuk mengisi `Cluster_1..N`.
+  `state.enodebClusterMap` (daftar **lengkap & posisional** cluster per entity, §37) untuk mengisi
+  `Cluster_1..N`.
 - Streaming langsung ke disk di main process → tak menahan seluruh dataset di memori renderer.
 - `kpi:writeTextFile` (main.ts) terpisah dipakai untuk **export CSV per-chart** (dataset chart kecil,
   dibangun di renderer lalu ditulis sekali jalan).
@@ -1220,6 +1235,11 @@ Kini renderer hanya menyebut **peran file**, main process yang menentukan judul/
 (karakter ilegal Windows di-strip, direktori dibuang) ⇒ dialog selalu terbuka di lokasi default OS,
 bukan yang dipilih renderer. Tipe `FileDialogKind`/`SaveDialogKind` di `src/types/index.ts`.
 
+> **(v1.13.2)** `kpi:openFileDialog` kini memakai `defaultPath` — folder tempat user terakhir
+> memilih file (§40). Itu **tidak** melonggarkan batas ini: direktorinya diingat di main process dan
+> diturunkan dari path yang sudah dipilih user, bukan dikirim renderer. Save dialog tetap tanpa
+> `defaultPath` direktori.
+
 ### 8. `kpi:writeTempFile` tanpa batasan nama
 
 Traversal sudah diblok sejak §29 (`path.basename`), tapi nama file masih bebas — renderer bisa
@@ -1322,6 +1342,458 @@ Keduanya diuji negatif secara lokal (sengaja disuntik regresi → asersi gagal s
 > `electron/security.ts` gagal saat import ("require is not defined"). Config test juga yang
 > memasukkan `electron/**/*.test.ts`; tanpa itu, separuh kode yang berjalan dengan privilege Node
 > penuh tak akan pernah terjaring.
+
+---
+
+## 37. Kolom Cluster Export Raw = Kolom Cell List (Posisional) (v1.12.1)
+
+**File:** `src/utils/configFiles.ts` (`clusterSlotMap`, `parseCellList`), `src/types/index.ts`
+(`CellListRow.clusterSlots`), `electron/duckdb-handler.ts` (`mergeSlots`, `buildCellListIndex`,
+`ClusterContrib.slots`, `handleParse`, `handleExportRaw`), test:
+`src/utils/configFiles.test.ts` + `electron/clusterExport.itest.ts`.
+
+**Gejala:** pada Export Raw, isi kolom `Cluster_2..Cluster_5` tidak cocok dengan Cell List —
+nilai `Cluster 2` muncul di `Cluster_3`, `Cluster 3` di `Cluster_4`, `Cluster 4` di `Cluster_5`.
+
+**Akar masalah — posisi kolom hilang saat parse.** `parseCellList` memindai daftar
+`CLUSTER_KEYS` lalu **mem-`push`** setiap nilai non-kosong ke satu array rapat. Array itu yang
+dipakai export sebagai `Cluster_{j+1} = cls[j]`, jadi setiap "lubang" atau kolom ekstra
+menggeser semua nilai sesudahnya:
+
+| Bentuk Cell List | Hasil lama | Efek |
+|------------------|------------|------|
+| `Cluster` + `Cluster 1..5` | `[CORE, C1, C2, C3, C4]` | `Cluster` merebut slot 0 ⇒ semua kolom bernomor **geser kanan**, `C5` hilang kena clamp 5 |
+| `Cluster_2` kosong | `[A1, A3, A4]` | sisanya **geser kiri** |
+| `Cluster_3 = NIL` | `[A1, A2, NIL, A4]` | placeholder jadi nama cluster |
+
+**Perbaikan — slot, bukan daftar.** `clusterSlotMap(columns)` memetakan tiap header cluster ke
+**slot tetap**: kolom bernomor memiliki slot yang disebut namanya (`Cluster_3` → slot 2), kolom
+tanpa nomor (`Cluster`, `Cluster Name`, `Area`) mengisi slot **sisa** — jadi `Cluster` tidak lagi
+bisa mendorong kolom bernomor. `CellListRow` membawa dua bentuk:
+
+- **`clusterSlots`** — posisional, `""` untuk kolom yang memang kosong. Hanya ini yang dipakai
+  Export Raw. Nilai `NIL`/`N/A`/`-` (`isNullLike`) dihitung kosong.
+- **`clusters`** — daftar rapat & unik, tetap dipakai untuk **keanggotaan** (grouping cluster,
+  chip `ClusterFilterBar`, filter §30, `entity_cluster`). **Tidak ada perubahan perilaku** di
+  jalur agregasi.
+
+Slot mengalir tanpa mengubah jalur membership: `buildCellListIndex` menambah `slotsByCompound`/
+`slotsByEnodebId`/`slotsByNeName` + `slotCount` (kembar posisional dari tiga map lama, isi map
+lama **tak disentuh**) → `ClusterContrib.slots` → `handleParse` menggabungkannya di `cellSlotMap`/
+`enbSlotMap` via **`mergeSlots`** (slot i tetap slot i; baris Cell List kedua untuk cell yang sama
+hanya mengisi slot yang masih kosong, nilai berbeda pada slot terisi **di-append** di belakang agar
+tak ada yang hilang) → `state.cellClusterMap`/`enodebClusterMap`.
+
+`state.maxClusterCols` kini = **`idx.slotCount`** (jumlah kolom `Cluster_N` yang didefinisikan Cell
+List, clamp 1..5), bukan lagi ukuran set terbesar — kolom tetap muncul walau tak ada satu pun cell
+yang mengisi slot terakhir, sehingga layout export mencerminkan file sumbernya.
+
+**Kompatibilitas:** `clusterSlots` opsional di sisi main process — bila absen, `buildCellListIndex`
+jatuh ke daftar rapat, yaitu persis perilaku lama. Bucket `outside cluster` (§21) tak berubah:
+entity tanpa entri Cell List tetap mengisi **semua** kolom dengan `Outside Cluster 1..N`.
+
+> **Verifikasi:** `electron/clusterExport.itest.ts` menjalankan **engine DuckDB asli** lewat handler
+> IPC sungguhan (`kpi:parse` → `kpi:exportRaw`, `ipcMain` di-mock) dan membaca CSV hasilnya:
+> `Cluster_1..5` = `C1,C2,C3,C4,CORE` untuk cell penuh, `D1,,D3,,CORE` untuk cell dengan
+> `Cluster 2`/`Cluster 4` kosong, dan `Outside Cluster 1..5` untuk cell di luar Cell List.
+> Negative control (kode lama, `git stash`) gagal persis dengan geseran yang dilaporkan
+> (`CORE,C1,C2,C3,C4`). Test ini **di luar `npm test`/CI** karena butuh binding duckdb
+> ter-compile (§34) — jalankan `npm run test:integration` (config `vitest.integration.config.ts`,
+> pola `electron/**/*.itest.ts`). Unit test parser: `src/utils/configFiles.test.ts` (9 test).
+
+---
+
+## 38. Range Before Otomatis + Jam 24-Jam (v1.13.0)
+
+**File:** `src/utils/timeRange.ts` (`shiftDaysLocal`), `src/types/index.ts` (`RangeMode`),
+`src/store/useAppStore.ts` (`rangeMode`/`autoOffsetDays`, `derivedBefore`, `setRangeMode`/
+`setAutoOffsetDays`/`setAfterRange`), `src/components/Sidebar.tsx` (`RangeModePanel`,
+`DateHourRange`), test: `src/utils/timeRange.test.ts`.
+
+### Manual ↔ Auto
+
+Section **Time Ranges** kini diawali toggle **Manual / Auto** (`Segmented`, default **Manual** —
+perilaku lama persis).
+
+| Mode | Before | After |
+|------|--------|-------|
+| **Manual** | diisi tangan | diisi tangan |
+| **Auto** | **diturunkan** = After − `autoOffsetDays` hari kalender (read-only, badge `auto −Nd`) | diisi tangan |
+
+Contoh: After `30 Agu 2026 13:00 → 17:00`, offset 7 ⇒ Before `23 Agu 2026 13:00 → 17:00`.
+
+- **Offset dapat diatur** (1–365, default **7**). Tujuh hari = hari yang sama minggu sebelumnya,
+  baseline lazim untuk KPI jaringan karena menahan bentuk trafik hari-kerja tetap; `1` memberi
+  komparasi H-1. Field meng-commit **tiap ketikan yang valid** (Before ikut hidup) sambil menahan
+  teks mentah di draft, jadi "1" dalam perjalanan menuju "14" tak ter-clamp dan field yang
+  dikosongkan tetap bisa diketik ulang.
+- Input Before **di-disable** di mode Auto. Sengaja: kalau keduanya bisa diedit, ada dua sumber
+  kebenaran dan satu pasti basi.
+- Berpindah ke Auto **langsung menurunkan** Before dari After yang sedang aktif — panel tak pernah
+  menampilkan nilai ketikan lama di bawah label "Auto".
+- Auto-populate pasca-parse ikut mode: After tetap paruh-kedua data, tapi Before memakai aturan
+  Auto (bukan paruh-pertama) supaya angka yang tampil selalu cocok dengan toggle yang dipilih.
+
+**Pergeseran memakai aritmetika kalender** (`shiftDaysLocal` → `new Date(y, m, d − N, h, min)`),
+bukan `ts − N × 86.400.000`. Melewati batas DST, versi milidetik-tetap mendarat beda satu jam —
+padahal justru **jam dinding** yang dipilih user itulah yang harus tetap.
+
+### Picker jam 24-jam
+
+`DateHourRange` tak lagi memakai `<input type="datetime-local">`, melainkan
+**`<input type="date">` + `<select>` jam `00:00`–`23:00`**. Dua alasan:
+
+1. `datetime-local` dirender oleh Chromium mengikuti locale — di `en-US` ia keluar sebagai
+   **AM/PM**, yang bukan cara orang membaca window KPI jaringan. Select eksplisit membuatnya
+   24-jam di locale mana pun.
+2. Engine memang **granular per jam** (`dtWindow` membulatkan ke bawah ke jam), jadi menit pada
+   `datetime-local` selalu dibuang. Date + jam adalah representasi yang jujur.
+
+Mode **Daily** (§28) tak berubah: tetap date-only, start dipatok `00:00`, end `23:00` — pematokan
+itu kini lewat parameter `dailyHour` pada helper baris yang sama.
+
+### Peringatan
+
+- **Baru:** window Before hasil turunan yang mulai **sebelum** `dataMinTs` (offset panjang di atas
+  dataset pendek) memunculkan banner merah "Derived Before starts before the parsed data". Alternatif
+  yang ditolak: diam-diam mengecilkan offset atau kembali ke pembagian paruh — keduanya membuat
+  angka yang tampil tak lagi mencerminkan toggle yang dipilih user.
+- **Tetap:** peringatan overlap `Before end ≥ After start` masih berlaku, dan memang bisa terpicu di
+  mode Auto ketika window After lebih panjang dari offset-nya.
+
+> **Backend/IPC tidak berubah.** `calculate()` tetap mengirim `beforeRange`/`afterRange` sebagai dua
+> window biasa; Auto hanyalah cara mengisi salah satunya.
+>
+> Verifikasi: dijalankan di Vite dev server dan dikemudikan lewat DOM — contoh yang dilaporkan
+> (`30 Agu 13:00–17:00` → `23 Agu 13:00–17:00`), offset 1/7/14/30, kosongkan-lalu-ketik-ulang, Auto→
+> Manual (input hidup lagi, nilai terakhir dipertahankan), mode Daily (jam hilang, patokan 00/23
+> bertahan saat balik ke Hourly), dan kedua banner peringatan muncul/hilang tepat. Console bersih.
+> Unit test `shiftDaysLocal`: 7 test (batas bulan/tahun, hari kabisat, jam dinding tetap).
+
+---
+
+## 39. StatPill = Agregat Tabel, Bukan Rata-rata Datar (v1.13.1)
+
+**File:** `electron/duckdb-handler.ts` (`OverlaySeries.beforeAgg/afterAgg`, `buildOverlaySeries`,
+`handleChartOverlay`), `src/types/index.ts`, `src/ipc/ipcClient.ts`, `src/store/useAppStore.ts`
+(`refreshOverlay`), `src/components/KPIChart.tsx`, test: `electron/pillAlignment.itest.ts`.
+
+**Gejala:** untuk KPI yang sama dan window yang sama, pill `Before`/`After` di header panel chart
+tak pernah cocok dengan baris tabel di atasnya — mis. tabel `55.647 / 89.778`, pill `52.35 / 82.36`.
+
+**Akar masalah — dua cara agregasi atas baris yang sama:**
+
+| | Sumber | Cara hitung |
+|---|---|---|
+| **Tabel** | `aggregateEntity` | **satu** query atas seluruh window → `SUM(a)/SUM(b)`, **ter-bobot volume** |
+| **Pill (lama)** | `aggregateHour` → `avg()` di renderer | agregat per jam lalu **dirata-rata datar**, **tanpa bobot** |
+
+Untuk KPI rasio keduanya beda secara matematis kecuali tiap jam kebetulan bervolume sama. Diukur
+pada engine asli dengan data & window identik:
+
+```
+jam 1: delay_time=100,  packets=10   → 10.0
+jam 2: delay_time=9000, packets=90   → 100.0
+
+tabel (rasio total)     = (100+9000)/(10+90) = 91.0
+pill  (rata-rata datar) = (10+100)/2         = 55.0
+```
+
+Rata-rata datar juga **melewati jam kosong** (`null` di-filter), menambah selisih.
+
+**Perbaikan.** `buildOverlaySeries` kini juga memanggil **`aggregateGlobalWindow`** — fungsi yang
+sudah ada sejak §28, agregat scope-wide satu nilai per KPI per window, yaitu SQL yang sama dengan
+tabel — dan menaruh hasilnya di `OverlaySeries.beforeAgg`/`afterAgg`. `KPIChart` membaca field itu
+(`bAgg`/`aAgg`) menggantikan `avg(beforeData)`; helper `avg` dihapus. Biayanya 2 query window per
+refresh overlay, kecil dibanding query per-jam yang memang sudah jalan.
+
+Karena field-nya menempel pada `OverlaySeries`, **kedua** produsen ikut terisi tanpa plumbing baru:
+`kpi:query` (saat Calculate) dan `kpi:chartOverlay` (saat chip cluster diganti). Efeknya pill sama
+persis dengan baris tabel cluster yang sedang dipilih.
+
+**Garis chart sengaja tidak disentuh.** Deret per-jam (`beforeData`/`afterData`, dan garis Timeline
+lewat `handleChartTimeline`) sudah benar — satu nilai jujur per jam. Yang keliru hanya cara
+meringkasnya jadi satu angka.
+
+**Ikutan yang ditutup sekalian:** `kpi:chartOverlay` kini menerima `granularity`/`dailyMode`/
+`busyHourKpi` (opsional, absen ⇒ semua jam). Tanpa itu, mengganti chip cluster di mode **Daily →
+Busy Hour** (§28) membuat pill meringkas 24 jam sementara tabel menampilkan jam peak saja. Busy
+hour di sini diresolusi atas **cluster aktif**, konsisten dengan §28 ("global atas konteks filter
+masing-masing").
+
+> **Verifikasi:** `electron/pillAlignment.itest.ts` (3 test, engine DuckDB asli lewat handler IPC):
+> (1) pill `beforeAgg`/`afterAgg` **sama persis** dengan `tableRows[0]`, garis tetap `[10, 100]`,
+> dan rata-rata datar lama (`55`) terbukti beda; (2) setelah `kpi:chartOverlay` per cluster, pill
+> cocok dengan baris cluster itu untuk dua cluster yang nilainya berbeda; (3) mode Busy Hour
+> menyempit ke jam peak — negative control (filter busy-hour dimatikan) gagal persis dengan
+> `86.59` vs `130.77`. Jalankan `npm run test:integration` (§34).
+
+---
+
+## 40. Picker File Ingat Folder Terakhir (v1.13.2)
+
+**File:** `electron/main.ts` (`DirMemory`, `loadDirMemory`, `usableDir`, `rememberDir`,
+`kpi:openFileDialog`), test: `electron/dialogDir.itest.ts`.
+
+Counter CSV biasanya tersimpan beberapa folder dalam di share; menavigasi ke sana tiap kali
+meng-upload adalah friksi yang dihapus di sini. Dialog kini terbuka di folder pilihan terakhir.
+
+### Urutan resolusi `defaultPath`
+
+1. Folder terakhir untuk **peran itu sendiri** (`counter` / `cellList` / `formula`).
+2. Kalau peran itu belum pernah dipakai → folder terakhir untuk **peran mana pun** (`last`).
+   Jadi Cell List yang baru pertama kali dipilih mendarat di sebelah counter CSV, bukan di Documents.
+3. Kalau keduanya kosong atau foldernya sudah tak ada → **tak ada `defaultPath`**, Electron memakai
+   default OS. Ini yang terjadi di **launch pertama**.
+
+`usableDir` mem-`stat` folder sebelum menawarkannya — share yang ter-unmount atau folder yang
+dihapus diabaikan, bukan diteruskan sebagai path basi.
+
+### Persistensi
+
+Disimpan ke `dialog-dirs.json` di `app.getPath('userData')`, dibaca **lazy** sekali per run
+(`userData` butuh app yang sudah ready). Konsekuensinya pengecualian "default OS" hanya berlaku di
+launch **pertama kali**, bukan tiap kali app dibuka.
+
+Ini **tidak** menabrak §2 ("tidak ada persistensi"): yang ditulis hanya **path direktori** sebagai
+preferensi UI — tak ada data counter maupun isi config. DuckDB tetap `:memory:`, config CSV tetap
+dibaca ulang tiap sesi, dan tak ada dependency baru (cukup `fs` + `app.getPath`). Tulis gagal
+(profil read-only) di-swallow: memilih file tak boleh ikut rusak karena preferensi gagal disimpan.
+
+### Kenapa state-nya di main process
+
+Ini bukan detail implementasi yang bebas dipindah. **§33.7** memindahkan opsi dialog ke main
+tepatnya karena renderer yang bisa mengarahkan `defaultPath` dapat membuka picker berjudul
+"Select Cell List" yang sudah berada di folder `.ssh` user — sekali user menekan OK, private key itu
+jadi terotorisasi (`pathGuard`, §31) dan terbaca lewat `kpi:readTextFile`.
+
+Karena itu: setiap direktori di sini **diturunkan dari path yang sudah dipilih user** di dialog
+native, renderer tak pernah memasoknya dan tak pernah melihatnya. `kind` yang datang lintas bridge
+juga divalidasi lewat `OPEN_DIALOGS.get()` (Map, bukan object literal — §33.7) **sebelum** dipakai
+meng-index memori folder, jadi key warisan seperti `constructor`/`__proto__` tak pernah sampai ke
+objeknya; pembacaan file pun hanya menyalin key di allowlist `DIR_KEYS`.
+
+> **Verifikasi:** `electron/dialogDir.itest.ts` (7 test) menjalankan handler `kpi:openFileDialog`
+> yang **sungguhan** dari `main.ts` dengan `app`/`dialog` Electron di-mock: launch pertama tanpa
+> `defaultPath`; klik kedua di folder yang sama; fallback global untuk peran baru; slot per-peran
+> menang atas fallback; folder terhapus diabaikan (dan kalau semuanya hilang → default OS); cancel
+> tak mengubah apa pun; `kind` tak dikenal ditolak. Persistensi diuji dengan **restart sungguhan**
+> (`vi.resetModules()` + re-import `main.ts`, jadi cache in-memory benar-benar kosong) — negative
+> control yang mematikan pembacaan file gagal persis di test itu. `npm run test:integration` (§34).
+
+---
+
+## 41. Nilai Cluster: Median / P10 / P90 antar-Cell (v1.14.0)
+
+**File:** `electron/security.ts` (`ClusterRollup`, `safeRollup`, `rollupExpr`),
+`electron/duckdb-handler.ts` (`QueryCtx.memberCol`, `rollupActive`, `splitByRollup`,
+`rollupSelectExprs`, `memberCte`, `aggregateEntity`/`aggregateHour`/`aggregateGlobalWindow`),
+`src/utils/configFiles.ts` (`isVolumeKpi`, `percentileTail`), `src/store/useAppStore.ts`
+(`clusterRollup`, `setClusterRollup`, `setKpiWeighted`, `keepWeightedOverrides`),
+`src/components/Sidebar.tsx` (`ClusterRollupPanel`, chip per-KPI), `src/components/DataTable.tsx`
+(badge `n`), test: `electron/clusterRollup.itest.ts` + `src/utils/configFiles.test.ts`
++ `electron/security.test.ts`.
+
+### Masalah
+
+Baris cluster selalu satu `SUM(a)/SUM(b)` yang **dikumpulkan atas seluruh cell-jam** di
+cluster itu. Untuk KPI rasio, itu berarti cell bervolume besar **mendominasi** angka cluster.
+Terukur pada engine asli (5 cell, satu di antaranya membawa 9000 attempt):
+
+```
+per-cell CSSR:  A 10%   B 90%   C 50%   D 99%   E 0,056%   (E = 5/9000)
+
+weighted = (10+90+50+99+5) / (100+100+100+100+9000) x 100 = 2,70 %   <- nilai cell E
+median   =                                                  50,0 %   <- cell tipikal
+```
+
+Keduanya benar; yang pertama menjawab "berapa rasio total cluster", yang kedua "seperti apa
+cell pada umumnya di cluster ini". Sebelumnya hanya yang pertama tersedia.
+
+### Toggle
+
+Section **Scope** (hanya saat scope = `cluster`) mendapat **Cluster value**:
+
+| Pilihan | Nilai cluster |
+|---------|----------------|
+| **Weighted** (default) | perilaku lama persis — satu total dikumpulkan atas semua cell-jam |
+| **Median** | KPI dihitung per cell atas seluruh window, lalu `median()` antar-cell |
+| **P10** / **P90** | idem, `quantile_cont(k, 0.1)` / `(k, 0.9)` |
+
+Tombol roll-up sengaja bernama **literal** ("P10"/"P90"), bukan "worst": P10 selalu ekor
+bawah dan P90 ekor atas, tapi **sisi mana yang buruk berbalik mengikuti arah KPI** — untuk
+CSSR (`direction: UP`) decile yang menyakitkan ada di **P10**, sedangkan untuk Drop Rate
+(`DOWN`) ada di **P90**. Satu label global akan salah untuk separuh KPI sekaligus, jadi
+bacaannya dieja **per KPI** di chip sidebar: `P10 · worst`, `P90 · best`, dan sebaliknya
+(`percentileTail` di `src/utils/configFiles.ts`).
+
+Chip **diam** (tanpa sufiks) di dua keadaan, karena tak ada yang jujur untuk dikatakan:
+`median` adalah cell tipikal ke arah mana pun KPI menunjuk, dan **auto-KPI (§26)** membawa
+`direction: "UP"` yang tak pernah dipilih siapa pun — menyebut P90 sebuah counter mentah
+sebagai "best" berarti mengarang klaim dari sebuah default (utilisasi PRB yang lebih tinggi
+bukan hal yang lebih baik). Tooltip-nya menyebutkan alasan itu.
+
+**Hanya di scope cluster.** Cluster adalah satu-satunya level yang punya populasi anggota di
+bawahnya untuk dideskripsikan; di scope cell barisnya **adalah** anggota itu, dan di `all`
+tak ada pengelompokan sama sekali.
+
+### Populasi: antar-cell, per window
+
+Grain lapis dalam = **cell** (`QueryCtx.memberCol`; `entity_enodeb` bila hanya file eNodeB
+yang dimuat). Satu nilai per cell untuk **seluruh** window, lalu statistik antar-cell:
+
+```sql
+WITH m AS (                                   -- lapis dalam: formula user, per cell
+  SELECT entity_cluster AS __e, entity_cell AS __m, (SUM(a)/NULLIF(SUM(b),0)*100) AS k0
+  FROM cell_counters WHERE ... GROUP BY entity_cluster, entity_cell
+)
+SELECT __e AS entity, count(*) AS __n, median(k0) AS k0   -- lapis luar: distribusi
+FROM m GROUP BY __e
+```
+
+Alternatif yang ditolak: populasi antar **cell-jam**. Itu mencampur ragam spasial dan temporal,
+sehingga P10 ikut menangkap jam sepi, bukan hanya cell buruk.
+
+Pada jalur JOIN multi-cluster (§21), lapis dalam di-`GROUP BY cc.cluster, co.entity_cell` —
+cell yang milik dua cluster ikut memberi suara di **keduanya**.
+
+### KPI volume tetap weighted
+
+"Payload cell median" tak menjawab pertanyaan apa pun tentang cluster; yang ditanya adalah
+totalnya. `KpiFormula.weighted` menandai KPI semacam itu, di-seed oleh **`isVolumeKpi`**
+(nama/counter mengandung traffic, payload, volume, erlang, byte, octet, tonnage — atau unit
+KB/MB/GB/TB/Erl) dan **dapat dikoreksi per KPI** lewat chip di daftar KPI sidebar
+(Σ = weighted, sebaliknya = nama roll-up aktif). Chip hanya muncul saat roll-up bukan
+`weighted`, karena di sana semua KPI memang weighted.
+
+Heuristiknya **sengaja sempit**: throughput (Mbps) dan utilisasi **tidak** masuk — keduanya
+laju per-cell yang justru sebaran antar-cell-nya menarik. Term yang salah menangkap laju lebih
+buruk daripada yang melewatkan volume: yang terlewat terlihat di sidebar dan bisa dibalik user,
+sedangkan default keliru yang tak terlihat itulah yang diam-diam membuat angka tak bisa
+dipercaya. Batas kata dipakai agar `erl` tak menyala di dalam `overload`.
+
+Override user **bertahan melewati re-parse** (`keepWeightedOverrides`, kembar `prevAggOf` §26) —
+kalau tidak, heuristik akan diam-diam memasang kembali jawabannya sendiri dan angka bergerak
+tanpa sebab yang terlihat.
+
+**Dua query, bukan satu.** KPI distribusi dan KPI weighted dijalankan terpisah lalu di-merge
+pada `kpi_id` (`splitByRollup`): begitu lapis dalam meringkas tiap cell jadi satu nilai, rasio
+berbobot yang benar **tak bisa** dipulihkan dari sana — `SUM(nilai per-cell)` bukan
+`SUM(a)/SUM(b)`.
+
+### Konsistensi ke chart, dan apa yang sengaja TIDAK ikut
+
+| Ikut roll-up | Alasan |
+|--------------|--------|
+| **StatPill** Before/After/Δ (`aggregateGlobalWindow`) | tabel median di sebelah pill weighted persis kekeliruan §39 memakai baju baru |
+| **Garis Timeline** (`aggregateHour`, hourly & daily) | tiap titik = statistik antar-cell yang punya baris di jam/hari itu |
+| **Day Compare** (§20) | sumbernya `aggregateHour` yang sama |
+
+| **Tidak** ikut | Alasan |
+|----------------|--------|
+| **Busy hour** (`busyHoursForWindow`) | "jam puncak jaringan" adalah pertanyaan tentang **total**; "jam saat cell median memuncak" akan memilih jam lain yang kurang berguna |
+| **Export Raw** (§27) | barisnya sudah per cell per jam — tak ada level untuk di-roll-up |
+
+Pill dihitung atas **cluster aktif** (`req.cluster`), jadi setelah ganti chip cluster ia cocok
+dengan baris tabel cluster itu — sama seperti §39.
+
+### Badge `n`
+
+Tabel menampilkan jumlah cell di populasi (`nBefore`, plus `→ nAfter` bila berbeda). Median
+atas 4 cell dan atas 400 tampil identik di kolom nilai padahal bukan klaim yang sama, dan kedua
+window bisa berbeda populasinya karena cell tanpa baris di suatu window tidak masuk hitungan.
+`count(*)` dihitung atas anggota yang punya baris di window itu — bukan per-KPI, jadi KPI
+dengan pola NULL berbeda memakai angka yang sama.
+
+### Keamanan — `ALLOWED_FUNCS` tidak ditambah
+
+`median`/`quantile_cont` **tidak pernah** boleh dijangkau dari string user. Keduanya
+dibangkitkan `rollupExpr` dari tabel tetap yang di-key oleh enum tervalidasi (`safeRollup`;
+nilai tak dikenal → `weighted`), dan hanya diterapkan pada alias internal `k0`, `k1`, …
+Formula CSV tetap ada di lapis **dalam**, melewati `autoQuoteFormula` + `isSafeQuotedFormula`
+persis seperti sebelumnya — formula yang menyebut `median(...)` **tetap ditolak** (§29), dan
+`security.test.ts` mengunci hal itu supaya roll-up ini tak diam-diam membuka pintu yang
+allowlist ada untuk menutupnya.
+
+### Batasan yang diketahui
+
+- **Δ pada median bukan median dari Δ per cell.** Baris tabel membandingkan median Before
+  dengan median After — dua ringkasan populasi. Itu bukan "perbaikan cell tipikal", karena
+  cell yang membentuk kedua median tak harus sama.
+- **Populasi bisa berbeda antar-window** (lihat badge `n`). Disengaja: memaksa irisan cell yang
+  sama akan diam-diam membuang cell yang baru on-air di periode After.
+- **P10/P90 dengan sedikit cell** adalah interpolasi antar dua cell (`quantile_cont`), bukan
+  nilai cell sungguhan. Untuk cluster berisi 3–4 cell, angkanya lebih baik dibaca sebagai
+  batas kasar daripada sebagai "cell ke-10 persentil".
+
+> **Verifikasi:** `electron/clusterRollup.itest.ts` (10 test, engine DuckDB asli lewat handler
+> IPC): weighted `2,7021` vs median `50` vs P10 `4,0333` vs P90 `95,4` pada fixture di atas;
+> **negative control** menuntut kedua angka itu benar-benar berjauhan (>40) agar test tak lolos
+> karena roll-up diabaikan diam-diam; payload tetap `35` (SUM 5 cell) di dalam query yang sama
+> dengan CSSR median; scope cell tak tersentuh (5 baris, tanpa `n`); roll-up tak dikenal
+> mendarat di weighted; pill = baris tabel, dan negative control yang **menghapus**
+> `clusterRollup` dari payload `kpi:chartOverlay` gagal persis seperti seharusnya. Sidebar
+> dikemudikan lewat DOM di Vite dev server: chip menandai CSSR/Drop Rate/Throughput sebagai
+> `Median` dan Payload/Traffic sebagai `Σ`, klik chip membalik override tanpa ikut mengubah
+> seleksi KPI, dan chip hilang saat kembali ke `Weighted`. Label ekor diverifikasi dengan empat
+> KPI dua arah berdampingan: pada **P10** → CSSR/Availability `worst`, Drop Rate/Latency `best`;
+> pada **P90** keempatnya **berbalik** persis. `percentileTail` punya 4 unit test sendiri
+> (termasuk auto-KPI yang harus diam). Jalankan `npm run test:integration` (§34).
+
+---
+
+## 42. Tab Trend — Chart tanpa Framing Before/After (v1.15.0)
+
+**File:** `src/store/useAppStore.ts` (`ViewMode`), `src/components/Header.tsx` (tab keempat),
+`src/App.tsx` (routing view), `src/components/KPIChart.tsx` (prop `plain` →
+`ChartPanel` → `TimelineChart`).
+
+Chart Timeline selalu membingkai dirinya sebagai komparasi: pita periode, label
+`BEFORE`/`AFTER`, garis yang berganti warna di tepi jendela (§23), dan pill
+`Before`/`After`/`Δ` di header panel (§39). Itu benar untuk pertanyaan B/A — tapi
+tidak semua pembacaan chart adalah pertanyaan B/A. Untuk screenshot ke laporan,
+atau untuk KPI yang kebetulan sedang tidak dikomparasi, framing itu **mengklaim
+sesuatu yang tidak dimaksud**: pembaca melihat dua periode yang seolah sedang
+dipertentangkan.
+
+Tab **Trend** (header: `Table` · `Chart` · **`Trend`** · `Split`) menampilkan
+permukaan chart yang sama tanpa anotasi itu.
+
+| | Chart | Trend |
+|---|-------|-------|
+| Pita periode + label `BEFORE`/`AFTER` | ada | **tidak** |
+| Warna garis/bar | gradient per periode (chartA/chartB/netral) | **satu warna datar** (`chartA`) |
+| Pill `Before`/`After`/`Δ` (dan `Δ₁`/`Δ₂` dual) | ada | **tidak** |
+| Timeline / Day Compare, Line/Bar/Area, dual axis, Y-axis, kolom, resize, filter cluster, export CSV | ada | **sama persis** |
+
+**State-nya sengaja dibagi.** Kedua tab memakai `chartPanels`, `chartMode`,
+`timelineRange`, `selDays` dan `timelineDataMap` yang sama: keduanya berbeda
+**hanya pada apa yang dianotasi**, jadi susunan panel yang dibangun di satu tab
+adalah persis susunan yang diinginkan saat pindah ke tab lain — dan tak ada
+query IPC tambahan sama sekali. Yang tetap lokal per-instance adalah state
+sesi milik komponen (`yFit`, `cols`, `sizes`, `types`, §19/§22/§35), sama seperti
+yang sudah hilang saat berpindah Table↔Chart.
+
+**Implementasi = satu prop, bukan komponen kedua.** `plain` mengalir
+`KPIChart → ChartPanel → TimelineChart`; di dalamnya `bBand`/`aBand` menjadi
+`null` (ReferenceArea, pattern arsir §36, dan stop gradient ikut gugur bersama
+mereka) dan slot 1 dilukis `flat = chartA` — jalur `flat` yang memang sudah ada
+untuk mode dual, sehingga bar pun otomatis memakai satu warna tanpa `<Cell>`
+per-titik. Menyalin `TimelineChart` akan membuat dua salinan aturan geometri
+mark §35 yang harus dijaga selaras; satu prop tidak.
+
+**Yang tidak berubah:** tab Chart (diverifikasi berdampingan — pita arsir dual
+dan pill `Δ₁`/`Δ₂` utuh), Day Compare (mode itu memang tak pernah punya pita
+maupun pill, jadi kedua tab identik di sana), dan seluruh backend/IPC/store data
+— `ViewMode` hanya bertambah satu nilai.
+
+> **Verifikasi:** dirender di harness sementara (App penuh dengan store di-seed ke
+> `results`, tanpa DuckDB) dan dikemudikan lewat DOM: Trend single-line = satu
+> garis biru datar tanpa pita/pill; Trend dual (CSSR garis kiri + Payload bar
+> kanan) = tanpa pita arsir dan tanpa `Δ₁`/`Δ₂`, penanda `Y: 0-based (right)`
+> tetap; Trend + Bar single = bar seragam `chartA`; dan tab Chart yang sama
+> **terbukti tak berubah**. Console bersih; typecheck renderer + electron bersih,
+> 103 unit test lolos.
 
 ---
 

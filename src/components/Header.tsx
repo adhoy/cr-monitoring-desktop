@@ -61,10 +61,18 @@ export function Header() {
 
       <div style={{ display: "flex", alignItems: "center", gap: sp.sm }}>
         <div style={{ display: "flex", border: `1px solid ${c.border}`, borderRadius: r.lg, overflow: "hidden", background: c.surface2 }}>
-          {([["table", "Table"], ["chart", "Chart"], ["split", "Split"]] as const).map(([id, lbl]) => (
+          {(
+            [
+              ["table", "Table", "KPI comparison table"],
+              ["chart", "Chart", "Charts with the Before/After framing"],
+              ["trend", "Trend", "The same charts without Before/After bands or summary pills"],
+              ["split", "Split", "Table and charts side by side"],
+            ] as const
+          ).map(([id, lbl, tip]) => (
             <button
               key={id}
               onClick={() => s.setViewMode(id)}
+              title={tip}
               style={{
                 padding: "5px 14px",
                 border: "none",

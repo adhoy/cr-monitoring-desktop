@@ -34,7 +34,23 @@ export interface CellListRow {
   ne_name: string;
   /** All clusters this cell belongs to (from `cluster` / `cluster_1`..`cluster_5`). */
   clusters: string[];
+  /**
+   * The same clusters kept in their ORIGINAL column position: index `i` is the
+   * Cell List's `Cluster_{i+1}` column, `""` where that column was blank. The
+   * raw export writes `Cluster_1..N` from these slots, so a blank (or an extra
+   * un-numbered `Cluster` column) can no longer pull later clusters one column
+   * to the left/right. `clusters` stays the compact list used for membership.
+   */
+  clusterSlots: string[];
 }
+
+/**
+ * How the Before comparison window is chosen.
+ * `manual` — both windows are picked by hand.
+ * `auto`   — Before is DERIVED from After by shifting back N calendar days, so
+ *            "After = 30 Aug 13:00" gives "Before = 23 Aug 13:00" (N = 7).
+ */
+export type RangeMode = "manual" | "auto";
 
 /** Aggregation operator for auto-generated (no-formula-file) KPIs. */
 export type AggOp = "SUM" | "AVG" | "MAX" | "MIN";
@@ -57,7 +73,23 @@ export interface KpiFormula {
   counter?: string;
   /** Chosen aggregation operator (auto KPIs only; defaults to AVG). */
   agg?: AggOp;
+  /**
+   * Keep this KPI on the weighted total even when the cluster roll-up is set to
+   * median/P10/P90 (§41). True for volume KPIs — traffic, payload, Erlang — where
+   * "the median cell's payload" answers nothing anyone asked; the cluster wants
+   * the sum. Seeded from the KPI name by `isVolumeKpi`, overridable per KPI.
+   */
+  weighted?: boolean;
 }
+
+/**
+ * How a cluster row summarises the cells beneath it.
+ * `weighted` — one pooled `SUM(a)/SUM(b)` over every cell-hour (the default, and
+ *              the only behaviour before §41).
+ * `median` / `p10` / `p90` — evaluate the KPI per cell over the whole window,
+ *              then take that statistic across the cells in the cluster.
+ */
+export type ClusterRollup = "weighted" | "median" | "p10" | "p90";
 
 /** Scope granularity for grouping (the sidebar scope radio). */
 export type ScopeFilter = "all" | "cluster" | "enodeb" | "cell";
@@ -97,6 +129,15 @@ export interface TableRow {
   delta: number;
   deltaPct: number;
   trend: Trend;
+  /**
+   * Size of the population the distribution roll-up was taken over — the number
+   * of cells (or eNodeBs) with data in that window. Only set when the roll-up is
+   * median/P10/P90 (§41), and worth showing: a median over 4 cells and one over
+   * 400 read identically in the table but are not the same claim. The two windows
+   * can differ, because a cell with no rows in a window is not in its population.
+   */
+  nBefore?: number;
+  nAfter?: number;
 }
 
 /** Overlay (Before vs After) datetime series for one KPI. */
@@ -105,6 +146,15 @@ export interface OverlaySeries {
   labels: number[];
   beforeData: (number | null)[];
   afterData: (number | null)[];
+  /**
+   * The window's single scope-wide value — the same aggregation the table runs
+   * (one `SUM(a)/SUM(b)` over every row in the window), NOT the flat mean of
+   * the per-hour arrays above. For a ratio KPI those differ: averaging hourly
+   * ratios weights a quiet hour the same as the busiest one, which is why the
+   * header pills used to disagree with the table row next to them.
+   */
+  beforeAgg: number | null;
+  afterAgg: number | null;
   unit: string;
   name: string;
 }

@@ -14,8 +14,11 @@ import {
   finiteNum,
   safeWin,
   safeScope,
+  safeRollup,
+  rollupExpr,
   csvEsc,
   type ScopeFilter,
+  type ClusterRollup,
 } from './security'
 
 /* ------------------------------------------------------------------ */
@@ -333,7 +336,27 @@ interface CellListRow {
   enodeb_id: string
   ne_name: string
   clusters: string[]
+  /** Clusters at their original Cluster_1..N column position ('' = blank). */
+  clusterSlots?: string[]
 }
+
+/**
+ * Merge a row's positional cluster slots into an accumulator, keeping column
+ * identity: slot i always stays slot i. A second Cell List row for the same
+ * cell fills only the slots still empty; a genuinely different value in an
+ * already-taken slot is appended after the last slot rather than dropped.
+ */
+function mergeSlots(map: Map<string, string[]>, key: string, slots: string[]) {
+  let acc = map.get(key)
+  if (!acc) map.set(key, (acc = []))
+  slots.forEach((v, i) => {
+    if (!v) return
+    while (acc!.length <= i) acc!.push('')
+    if (!acc![i]) acc![i] = v
+    else if (acc![i] !== v && !acc!.includes(v)) acc!.push(v)
+  })
+}
+
 function buildCellListIndex(cellList: CellListRow[]) {
   // byCompound: exact (eNodeB ID + Local Cell ID) → clusters, used for cell files.
   // byEnodebId / byNeName: eNodeB-level keys, used only for eNodeB files.
@@ -341,14 +364,36 @@ function buildCellListIndex(cellList: CellListRow[]) {
   const byCompound = new Map<string, string[]>()
   const byEnodebId = new Map<string, string[]>()
   const byNeName = new Map<string, string[]>()
+  // Positional twins of the three maps above: same keys, but the clusters keep
+  // the Cluster_N column they came from. Only the raw export reads these — the
+  // compact lists still drive membership/aggregation, unchanged.
+  const slotsByCompound = new Map<string, string[]>()
+  const slotsByEnodebId = new Map<string, string[]>()
+  const slotsByNeName = new Map<string, string[]>()
+  // How many Cluster_N columns the Cell List defines — the export emits that
+  // many columns even if no single cell happens to fill the last one.
+  let slotCount = 0
   for (const r of cellList) {
     const cl = (r.clusters ?? []).filter(Boolean)
     if (!cl.length) continue
-    if (r.enodeb_id && r.cell_id) byCompound.set(`${r.enodeb_id}|${r.cell_id}`, cl)
-    if (r.enodeb_id) byEnodebId.set(r.enodeb_id, cl)
-    if (r.ne_name) byNeName.set(r.ne_name, cl)
+    // A Cell List parsed by an older renderer has no slots — fall back to the
+    // compact list, i.e. exactly the previous behaviour.
+    const sl = r.clusterSlots?.length ? r.clusterSlots : cl
+    if (sl.length > slotCount) slotCount = sl.length
+    if (r.enodeb_id && r.cell_id) {
+      byCompound.set(`${r.enodeb_id}|${r.cell_id}`, cl)
+      mergeSlots(slotsByCompound, `${r.enodeb_id}|${r.cell_id}`, sl)
+    }
+    if (r.enodeb_id) {
+      byEnodebId.set(r.enodeb_id, cl)
+      mergeSlots(slotsByEnodebId, r.enodeb_id, sl)
+    }
+    if (r.ne_name) {
+      byNeName.set(r.ne_name, cl)
+      mergeSlots(slotsByNeName, r.ne_name, sl)
+    }
   }
-  return { byCompound, byEnodebId, byNeName }
+  return { byCompound, byEnodebId, byNeName, slotsByCompound, slotsByEnodebId, slotsByNeName, slotCount }
 }
 // NOTE: cluster lookup is now an EXACT (eNodeB ID + Local Cell ID) match against
 // `byCompound` (cells) or `byEnodebId`/`byNeName` (eNodeB files), inlined in
@@ -415,8 +460,10 @@ const state = {
   // complete list to emit Cluster_1..Cluster_N columns).
   cellTableCounters: [] as string[],
   enodebTableCounters: [] as string[],
-  cellClusterMap: new Map<string, string[]>(), // `${enodeb_id}|${cell_id}` → clusters
-  enodebClusterMap: new Map<string, string[]>(), // `${enodeb_id}` → clusters
+  // Positional: index i = the Cell List's Cluster_{i+1} column ('' if blank),
+  // so the export reproduces that file's own cluster layout.
+  cellClusterMap: new Map<string, string[]>(), // `${enodeb_id}|${cell_id}` → cluster slots
+  enodebClusterMap: new Map<string, string[]>(), // `${enodeb_id}` → cluster slots
   maxClusterCols: 1,
 }
 
@@ -517,6 +564,8 @@ interface ClusterContrib {
   enodeb_id: string
   key2: string // cell_id (cell files) or ne_name (eNodeB files)
   clusters: string[]
+  /** Same clusters at their Cluster_1..N column position (raw export). */
+  slots: string[]
 }
 /**
  * Max cached cell-values (rows × columns) per file. Files above this are NOT
@@ -674,7 +723,12 @@ async function enrichCellFile(
         const cellCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
         const cluster = cellCl[0]
         const cellKey = `${cell.enodeb_id}|${cell.cell_id}`
-        if (!contribMap.has(cellKey)) contribMap.set(cellKey, { enodeb_id: cell.enodeb_id, key2: cell.cell_id, clusters: cellCl })
+        // Positional list for the export's Cluster_1..N columns; falls back to
+        // the compact one for cells with no Cell List entry (outside cluster).
+        const cellSlots = listClusters.length
+          ? idx.slotsByCompound.get(`${cell.enodeb_id}|${cell.cell_id}`) ?? cellCl
+          : cellCl
+        if (!contribMap.has(cellKey)) contribMap.set(cellKey, { enodeb_id: cell.enodeb_id, key2: cell.cell_id, clusters: cellCl, slots: cellSlots })
 
         const row: EnrichedRow = {
           ts,
@@ -787,7 +841,10 @@ async function enrichEnodebFile(
             : []
         const enbCl = listClusters.length ? listClusters : [hasCellList ? OUTSIDE_CLUSTER : ALL_CLUSTER]
         const cluster = enbCl[0]
-        if (!contribMap.has(enodeb_id)) contribMap.set(enodeb_id, { enodeb_id, key2: ne_name, clusters: enbCl })
+        const enbSlots = listClusters.length
+          ? idx.slotsByEnodebId.get(enodeb_id) ?? idx.slotsByNeName.get(ne_name) ?? enbCl
+          : enbCl
+        if (!contribMap.has(enodeb_id)) contribMap.set(enodeb_id, { enodeb_id, key2: ne_name, clusters: enbCl, slots: enbSlots })
 
         const row: EnrichedRow = {
           ts,
@@ -1034,6 +1091,9 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
   const cellClusters: { enodeb_id: string; cell_id: string; cluster: string }[] = []
   const ccSeen = new Set<string>()
   const cellClusterSet = new Map<string, Set<string>>()
+  // Positional twin of cellClusterSet, keyed the same way — feeds the raw
+  // export's Cluster_1..N columns (membership below stays order-insensitive).
+  const cellSlotMap = new Map<string, string[]>()
   state.hasMultiCluster = false
   const addCellCluster = (enodeb_id: string, cell_id: string, cluster: string) => {
     if (!cluster) return
@@ -1048,7 +1108,10 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     ccSeen.add(key)
     cellClusters.push({ enodeb_id, cell_id, cluster })
   }
-  for (const r of req.cellList ?? []) for (const cl of r.clusters ?? []) addCellCluster(r.enodeb_id, r.cell_id, cl)
+  for (const r of req.cellList ?? []) {
+    for (const cl of r.clusters ?? []) addCellCluster(r.enodeb_id, r.cell_id, cl)
+    mergeSlots(cellSlotMap, `${r.enodeb_id}|${r.cell_id}`, r.clusterSlots?.length ? r.clusterSlots : r.clusters ?? [])
+  }
 
   // ---- Cell counter files (each streamed into its own staging table; the
   // ---- merge/dedup/inheritance happens in SQL over those tables) ----
@@ -1060,7 +1123,10 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
     const fr = await getFileParse(c, 'cell', filePath, idx, hasCellList, cellListSig, logs, emit, table, seqRef)
     if (fr.ok) cellStaged.push({ table, cols: new Set(fr.counterCols) })
     for (const col of fr.counterCols) cellCounterCols.add(col)
-    for (const ct of fr.clusterContribs) for (const cl of ct.clusters) addCellCluster(ct.enodeb_id, ct.key2, cl)
+    for (const ct of fr.clusterContribs) {
+      for (const cl of ct.clusters) addCellCluster(ct.enodeb_id, ct.key2, cl)
+      mergeSlots(cellSlotMap, `${ct.enodeb_id}|${ct.key2}`, ct.slots?.length ? ct.slots : ct.clusters)
+    }
     if (fr.fMin < globalMin) globalMin = fr.fMin
     if (fr.fMax > globalMax) globalMax = fr.fMax
     cellMeta.push({
@@ -1077,6 +1143,7 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
   const enbStaged: StagedFile[] = []
   // All clusters seen per eNodeB (for the raw export's Cluster_1..N columns).
   const enbClusterSet = new Map<string, Set<string>>()
+  const enbSlotMap = new Map<string, string[]>()
   for (let i = 0; i < req.enodebFilePaths.length; i++) {
     const filePath = req.enodebFilePaths[i]
     const table = `stg_enb_${i}`
@@ -1090,6 +1157,7 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
         clusters.add(cl)
         eset.add(cl)
       }
+      mergeSlots(enbSlotMap, ct.enodeb_id, ct.slots?.length ? ct.slots : ct.clusters)
     }
     if (fr.fMin < globalMin) globalMin = fr.fMin
     if (fr.fMax > globalMax) globalMax = fr.fMax
@@ -1112,11 +1180,21 @@ async function handleParse(event: IpcMainInvokeEvent, req: {
   // Persist raw-export lookups (counter sets per table + full cluster lists).
   state.cellTableCounters = counterColumns
   state.enodebTableCounters = Array.from(enodebCounterCols).sort()
-  state.cellClusterMap = new Map(Array.from(cellClusterSet, ([k, v]) => [k, Array.from(v)]))
-  state.enodebClusterMap = new Map(Array.from(enbClusterSet, ([k, v]) => [k, Array.from(v)]))
-  let maxCl = 1
-  for (const v of cellClusterSet.values()) if (v.size > maxCl) maxCl = v.size
-  for (const v of enbClusterSet.values()) if (v.size > maxCl) maxCl = v.size
+  // Export lookups are the POSITIONAL maps: a cell with clusters only in the
+  // Cell List's Cluster_3 and Cluster_5 columns must export them there, not
+  // compacted into Cluster_1/Cluster_2. Cells absent from both maps (outside
+  // every cluster) fall back to the membership set so nothing regresses.
+  state.cellClusterMap = new Map(
+    Array.from(cellClusterSet, ([k, v]) => [k, cellSlotMap.get(k) ?? Array.from(v)])
+  )
+  state.enodebClusterMap = new Map(
+    Array.from(enbClusterSet, ([k, v]) => [k, enbSlotMap.get(k) ?? Array.from(v)])
+  )
+  // One export column per Cluster_N column the Cell List defines (clamped 1..5),
+  // widened if a merge pushed an extra distinct cluster past the last slot.
+  let maxCl = idx.slotCount || 1
+  for (const v of state.cellClusterMap.values()) if (v.length > maxCl) maxCl = v.length
+  for (const v of state.enodebClusterMap.values()) if (v.length > maxCl) maxCl = v.length
   state.maxClusterCols = Math.min(Math.max(maxCl, 1), 5)
 
   const cellCountersSorted = Array.from(cellCounterCols).sort()
@@ -1245,17 +1323,23 @@ interface QueryCtx {
   tsCol: string
   clusterCol: string
   entityCol: string // "" for scope=all
+  /**
+   * The finest entity BELOW a cluster: the population a distribution roll-up
+   * (§41) is taken over. `entity_cell` wherever cell data exists, `entity_enodeb`
+   * when only an eNodeB file was loaded — in both cases "one member, one vote".
+   */
+  memberCol: string
 }
 
 function buildCtx(scope: ScopeFilter, cluster: string): QueryCtx {
   const clusterActive = !!cluster && cluster !== 'all'
 
   if (scope === 'enodeb' && state.hasEnodeb) {
-    return { from: 'enodeb_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol: 'entity_enodeb' }
+    return { from: 'enodeb_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol: 'entity_enodeb', memberCol: 'entity_enodeb' }
   }
   if (!state.hasCell) {
     const entityCol = scope === 'enodeb' ? 'entity_enodeb' : scope === 'cluster' ? 'entity_cluster' : ''
-    return { from: 'enodeb_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol }
+    return { from: 'enodeb_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol, memberCol: 'entity_enodeb' }
   }
   if ((scope === 'cluster' || clusterActive) && state.hasMultiCluster) {
     const entityCol =
@@ -1265,11 +1349,13 @@ function buildCtx(scope: ScopeFilter, cluster: string): QueryCtx {
       tsCol: 'co.ts',
       clusterCol: 'cc.cluster',
       entityCol,
+      // Grouped alongside `cc.cluster`, so a cell in two clusters votes in both.
+      memberCol: 'co.entity_cell',
     }
   }
   const entityCol =
     scope === 'cell' ? 'entity_cell' : scope === 'enodeb' ? 'entity_enodeb' : scope === 'cluster' ? 'entity_cluster' : ''
-  return { from: 'cell_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol }
+  return { from: 'cell_counters', tsCol: 'ts', clusterCol: 'cluster', entityCol, memberCol: 'entity_cell' }
 }
 
 function whereClause(
@@ -1300,6 +1386,8 @@ interface KpiFormula {
   direction: 'UP' | 'DOWN'
   order: number
   sql_formula: string
+  /** Stay on the weighted total even under a distribution roll-up (§41). */
+  weighted?: boolean
 }
 function kpiSelectExprs(kpis: KpiFormula[]): string {
   return kpis
@@ -1310,6 +1398,53 @@ function kpiSelectExprs(kpis: KpiFormula[]): string {
       return isSafeQuotedFormula(q) ? `(${q}) AS k${i}` : `NULL AS k${i}`
     })
     .join(', ')
+}
+
+/* ------------------------------------------------------------------ */
+/* Cluster roll-up: distribution across members instead of one pooled  */
+/* total (§41)                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Does this query run the two-level roll-up?
+ *
+ * Only at `scope='cluster'`: a cluster is the one level with a population of
+ * members underneath it worth describing by a distribution. At cell scope the
+ * row IS the member, and at `all` there is no grouping to speak of.
+ */
+function rollupActive(scope: ScopeFilter, rollup: ClusterRollup): boolean {
+  return scope === 'cluster' && rollup !== 'weighted'
+}
+
+/**
+ * Split the KPIs into the ones the distribution applies to and the ones pinned
+ * to the weighted total (volume KPIs — see `KpiFormula.weighted`). The two halves
+ * run as separate queries and merge on `kpi_id`: once the inner level has
+ * collapsed each member to one value, there is no way to recover a correct
+ * weighted ratio from it, so they cannot share a pass.
+ */
+function splitByRollup(kpis: KpiFormula[]): { dist: KpiFormula[]; wtd: KpiFormula[] } {
+  const dist: KpiFormula[] = []
+  const wtd: KpiFormula[] = []
+  for (const k of kpis) (k.weighted ? wtd : dist).push(k)
+  return { dist, wtd }
+}
+
+/** Outer select list for a roll-up: `median(k0) AS k0, quantile_cont(k1, 0.1) AS k1, …` */
+function rollupSelectExprs(kpis: KpiFormula[], rollup: ClusterRollup): string {
+  return kpis.map((_k, i) => `${rollupExpr(rollup, `k${i}`)} AS k${i}`).join(', ')
+}
+
+/**
+ * The inner half of a roll-up: the user's formula evaluated once per member
+ * (plus whatever extra grouping key the caller needs, e.g. the entity or the
+ * hour). Identical to the flat path except for the added GROUP BY column — the
+ * formula still goes through `autoQuoteFormula` + `isSafeQuotedFormula`.
+ */
+function memberCte(ctx: QueryCtx, where: string, kpis: KpiFormula[], extra: { expr: string; alias: string }[]): string {
+  const cols = [...extra.map((e) => `${e.expr} AS ${e.alias}`), `${ctx.memberCol} AS __m`]
+  const keys = [...extra.map((e) => e.expr), ctx.memberCol]
+  return `SELECT ${cols.join(', ')}, ${kpiSelectExprs(kpis)} FROM ${ctx.from} WHERE ${where} GROUP BY ${keys.join(', ')}`
 }
 
 /** Display names of KPIs whose formula was rejected by the allowlist (for logs). */
@@ -1323,40 +1458,94 @@ function blockedKpiNames(kpis: KpiFormula[]): string[] {
   return out
 }
 
-/** Aggregate every KPI by scope entity for one window → Map<kpiId, Map<entity,val>>. */
-async function aggregateEntity(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], win: { startTs: number; endTs: number }, tsFilter?: number[] | null): Promise<Map<string, Map<string, number | null>>> {
-  const result = new Map<string, Map<string, number | null>>()
-  for (const k of kpis) result.set(k.kpi_id, new Map())
-  if (!kpis.length) return result
+/**
+ * Aggregate every KPI by scope entity for one window.
+ *
+ * `values` is Map<kpiId, Map<entity, val>>. `counts` is Map<entity, members> and
+ * is only populated under a distribution roll-up, where the reader needs to know
+ * how many cells the median/percentile was taken over.
+ */
+async function aggregateEntity(
+  c: any,
+  scope: ScopeFilter,
+  scopeSel: string[],
+  cluster: string,
+  kpis: KpiFormula[],
+  win: { startTs: number; endTs: number },
+  tsFilter?: number[] | null,
+  rollup: ClusterRollup = 'weighted'
+): Promise<{ values: Map<string, Map<string, number | null>>; counts: Map<string, number> }> {
+  const values = new Map<string, Map<string, number | null>>()
+  const counts = new Map<string, number>()
+  for (const k of kpis) values.set(k.kpi_id, new Map())
+  if (!kpis.length) return { values, counts }
   const ctx = buildCtx(scope, cluster)
   const where = whereClause(ctx, win, cluster, scope, scopeSel, tsFilter)
-  const exprs = kpiSelectExprs(kpis)
-  if (scope === 'all' || !ctx.entityCol) {
-    const rows = await allP(c, `SELECT ${exprs} FROM ${ctx.from} WHERE ${where}`)
-    const row = rows[0] ?? {}
-    kpis.forEach((k, i) => result.get(k.kpi_id)!.set('ALL', cleanNumber(row[`k${i}`])))
-  } else {
-    const rows = await allP(c, `SELECT ${ctx.entityCol} AS entity, ${exprs} FROM ${ctx.from} WHERE ${where} GROUP BY ${ctx.entityCol}`)
-    for (const row of rows) {
-      const entity = String(row.entity)
-      kpis.forEach((k, i) => result.get(k.kpi_id)!.set(entity, cleanNumber(row[`k${i}`])))
+
+  const dist = rollupActive(scope, rollup) ? splitByRollup(kpis) : { dist: [], wtd: kpis }
+
+  // Flat (weighted) pass — the pre-§41 query, unchanged.
+  if (dist.wtd.length) {
+    const exprs = kpiSelectExprs(dist.wtd)
+    if (scope === 'all' || !ctx.entityCol) {
+      const rows = await allP(c, `SELECT ${exprs} FROM ${ctx.from} WHERE ${where}`)
+      const row = rows[0] ?? {}
+      dist.wtd.forEach((k, i) => values.get(k.kpi_id)!.set('ALL', cleanNumber(row[`k${i}`])))
+    } else {
+      const rows = await allP(c, `SELECT ${ctx.entityCol} AS entity, ${exprs} FROM ${ctx.from} WHERE ${where} GROUP BY ${ctx.entityCol}`)
+      for (const row of rows) {
+        const entity = String(row.entity)
+        dist.wtd.forEach((k, i) => values.get(k.kpi_id)!.set(entity, cleanNumber(row[`k${i}`])))
+      }
     }
   }
-  return result
+
+  // Distribution pass — KPI per member first, statistic across members second.
+  if (dist.dist.length) {
+    const cte = memberCte(ctx, where, dist.dist, [{ expr: ctx.entityCol, alias: '__e' }])
+    const rows = await allP(
+      c,
+      `WITH m AS (${cte}) SELECT __e AS entity, count(*) AS __n, ${rollupSelectExprs(dist.dist, rollup)} FROM m GROUP BY __e`
+    )
+    for (const row of rows) {
+      const entity = String(row.entity)
+      counts.set(entity, Number(row.__n))
+      dist.dist.forEach((k, i) => values.get(k.kpi_id)!.set(entity, cleanNumber(row[`k${i}`])))
+    }
+  }
+  return { values, counts }
 }
 
-/** Per-hour aggregate of every KPI across the (filtered) scope → Map<kpiId, Map<ts,val>>. */
-async function aggregateHour(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], win: { startTs: number; endTs: number }, tsFilter?: number[] | null): Promise<Map<string, Map<number, number | null>>> {
+/**
+ * Per-hour aggregate of every KPI across the (filtered) scope → Map<kpiId, Map<ts,val>>.
+ *
+ * Under a distribution roll-up each point is the statistic across the members
+ * that had a row in THAT hour — the hourly analogue of the table's per-window
+ * figure, so the line and the row it summarises stay the same kind of number.
+ */
+async function aggregateHour(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], win: { startTs: number; endTs: number }, tsFilter?: number[] | null, rollup: ClusterRollup = 'weighted'): Promise<Map<string, Map<number, number | null>>> {
   const result = new Map<string, Map<number, number | null>>()
   for (const k of kpis) result.set(k.kpi_id, new Map())
   if (!kpis.length) return result
   const ctx = buildCtx(scope, cluster)
   const where = whereClause(ctx, win, cluster, scope, scopeSel, tsFilter)
-  const exprs = kpiSelectExprs(kpis)
-  const rows = await allP(c, `SELECT ${ctx.tsCol} AS t, ${exprs} FROM ${ctx.from} WHERE ${where} GROUP BY ${ctx.tsCol} ORDER BY ${ctx.tsCol}`)
-  for (const row of rows) {
-    const t = Number(row.t)
-    kpis.forEach((k, i) => result.get(k.kpi_id)!.set(t, cleanNumber(row[`k${i}`])))
+  const split = rollupActive(scope, rollup) ? splitByRollup(kpis) : { dist: [], wtd: kpis }
+
+  if (split.wtd.length) {
+    const exprs = kpiSelectExprs(split.wtd)
+    const rows = await allP(c, `SELECT ${ctx.tsCol} AS t, ${exprs} FROM ${ctx.from} WHERE ${where} GROUP BY ${ctx.tsCol} ORDER BY ${ctx.tsCol}`)
+    for (const row of rows) {
+      const t = Number(row.t)
+      split.wtd.forEach((k, i) => result.get(k.kpi_id)!.set(t, cleanNumber(row[`k${i}`])))
+    }
+  }
+  if (split.dist.length) {
+    const cte = memberCte(ctx, where, split.dist, [{ expr: ctx.tsCol, alias: '__t' }])
+    const rows = await allP(c, `WITH m AS (${cte}) SELECT __t AS t, ${rollupSelectExprs(split.dist, rollup)} FROM m GROUP BY __t ORDER BY __t`)
+    for (const row of rows) {
+      const t = Number(row.t)
+      split.dist.forEach((k, i) => result.get(k.kpi_id)!.set(t, cleanNumber(row[`k${i}`])))
+    }
   }
   return result
 }
@@ -1375,6 +1564,9 @@ async function busyHoursForWindow(
   refKpi: KpiFormula,
   win: { startTs: number; endTs: number }
 ): Promise<number[]> {
+  // Deliberately weighted, whatever the cluster roll-up is (§41): the busy hour
+  // is the hour the network as a whole peaks, which is a question about totals.
+  // "The hour the median cell peaked" would pick a different, less useful hour.
   const perHour = await aggregateHour(c, scope, scopeSel, cluster, [refKpi], win)
   const tsMap = perHour.get(refKpi.kpi_id) ?? new Map<number, number | null>()
   const bestByDay = new Map<number, { ts: number; val: number }>()
@@ -1399,17 +1591,29 @@ async function aggregateGlobalWindow(
   cluster: string,
   kpis: KpiFormula[],
   win: { startTs: number; endTs: number },
-  tsFilter?: number[] | null
+  tsFilter?: number[] | null,
+  rollup: ClusterRollup = 'weighted'
 ): Promise<Map<string, number | null>> {
   const out = new Map<string, number | null>()
   for (const k of kpis) out.set(k.kpi_id, null)
   if (!kpis.length) return out
   const ctx = buildCtx(scope, cluster)
   const where = whereClause(ctx, win, cluster, scope, scopeSel, tsFilter)
-  const exprs = kpiSelectExprs(kpis)
-  const rows = await allP(c, `SELECT ${exprs} FROM ${ctx.from} WHERE ${where}`)
-  const row = rows[0] ?? {}
-  kpis.forEach((k, i) => out.set(k.kpi_id, cleanNumber(row[`k${i}`])))
+  const split = rollupActive(scope, rollup) ? splitByRollup(kpis) : { dist: [], wtd: kpis }
+
+  if (split.wtd.length) {
+    const rows = await allP(c, `SELECT ${kpiSelectExprs(split.wtd)} FROM ${ctx.from} WHERE ${where}`)
+    const row = rows[0] ?? {}
+    split.wtd.forEach((k, i) => out.set(k.kpi_id, cleanNumber(row[`k${i}`])))
+  }
+  if (split.dist.length) {
+    // No entity key: the population is every member inside the current filter,
+    // which is exactly the cluster's own members once a cluster chip is active.
+    const cte = memberCte(ctx, where, split.dist, [])
+    const rows = await allP(c, `WITH m AS (${cte}) SELECT ${rollupSelectExprs(split.dist, rollup)} FROM m`)
+    const row = rows[0] ?? {}
+    split.dist.forEach((k, i) => out.set(k.kpi_id, cleanNumber(row[`k${i}`])))
+  }
   return out
 }
 
@@ -1429,13 +1633,32 @@ interface OverlaySeries {
   labels: number[]
   beforeData: (number | null)[]
   afterData: (number | null)[]
+  /**
+   * The window's single scope-wide value — the SAME aggregation the table runs
+   * (`aggregateGlobalWindow`, i.e. one `SUM(a)/SUM(b)` over every row in the
+   * window), not the flat mean of `beforeData`/`afterData`.
+   *
+   * Those two are different numbers for any ratio KPI: averaging the per-hour
+   * ratios weights a 10-packet 3 a.m. hour the same as a 9000-packet evening
+   * hour, so the header pills used to disagree with the table row beside them.
+   * The per-hour arrays stay exactly as they were — they are the chart line,
+   * and they are correct; only the summary needed the weighted figure.
+   */
+  beforeAgg: number | null
+  afterAgg: number | null
   unit: string
   name: string
 }
-async function buildOverlaySeries(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], before: { startTs: number; endTs: number }, after: { startTs: number; endTs: number }, busyBefore?: number[] | null, busyAfter?: number[] | null) {
+async function buildOverlaySeries(c: any, scope: ScopeFilter, scopeSel: string[], cluster: string, kpis: KpiFormula[], before: { startTs: number; endTs: number }, after: { startTs: number; endTs: number }, busyBefore?: number[] | null, busyAfter?: number[] | null, rollup: ClusterRollup = 'weighted') {
   const series: Record<string, OverlaySeries> = {}
-  const bAll = await aggregateHour(c, scope, scopeSel, cluster, kpis, before, busyBefore)
-  const aAll = await aggregateHour(c, scope, scopeSel, cluster, kpis, after, busyAfter)
+  const bAll = await aggregateHour(c, scope, scopeSel, cluster, kpis, before, busyBefore, rollup)
+  const aAll = await aggregateHour(c, scope, scopeSel, cluster, kpis, after, busyAfter, rollup)
+  // Two extra window-wide queries so the header pills report the same figure as
+  // the table instead of a flat mean of the hourly points (see OverlaySeries).
+  // The roll-up rides along for the same reason: a median table beside a weighted
+  // pill is the §39 mismatch wearing a different hat.
+  const bAgg = await aggregateGlobalWindow(c, scope, scopeSel, cluster, kpis, before, busyBefore, rollup)
+  const aAgg = await aggregateGlobalWindow(c, scope, scopeSel, cluster, kpis, after, busyAfter, rollup)
   for (const kpi of kpis) {
     const bMap = bAll.get(kpi.kpi_id) ?? new Map<number, number | null>()
     const aMap = aAll.get(kpi.kpi_id) ?? new Map<number, number | null>()
@@ -1444,6 +1667,8 @@ async function buildOverlaySeries(c: any, scope: ScopeFilter, scopeSel: string[]
       labels,
       beforeData: labels.map((t) => (bMap.has(t) ? bMap.get(t)! : null)),
       afterData: labels.map((t) => (aMap.has(t) ? aMap.get(t)! : null)),
+      beforeAgg: bAgg.get(kpi.kpi_id) ?? null,
+      afterAgg: aAgg.get(kpi.kpi_id) ?? null,
       unit: kpi.unit,
       name: kpi.display_name,
     }
@@ -1484,6 +1709,8 @@ async function handleQuery(event: IpcMainInvokeEvent, req: {
   granularity?: 'hourly' | 'daily'
   dailyMode?: 'normal' | 'busyHour'
   busyHourKpi?: KpiFormula | null
+  // (Cluster roll-up §41) optional; absent ⇒ the weighted total.
+  clusterRollup?: ClusterRollup
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
@@ -1491,6 +1718,7 @@ async function handleQuery(event: IpcMainInvokeEvent, req: {
   req.scopeFilter = safeScope(req.scopeFilter)
   req.before = safeWin(req.before, 'before')
   req.after = safeWin(req.after, 'after')
+  const rollup = safeRollup(req.clusterRollup)
   const blocked = blockedKpiNames(req.kpis ?? [])
   if (blocked.length) log(logs, 'warning', `Blocked ${blocked.length} KPI formula(s) with disallowed SQL — treated as empty: ${blocked.join(', ')}`)
   const timings: Record<string, number> = {}
@@ -1515,12 +1743,14 @@ async function handleQuery(event: IpcMainInvokeEvent, req: {
     lap('busyHours')
   }
 
-  const bAll = await aggregateEntity(c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.before, busyBefore)
+  const bAgg = await aggregateEntity(c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.before, busyBefore, rollup)
   lap('aggBefore')
   progress(25, 'Aggregating Before period...')
-  const aAll = await aggregateEntity(c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.after, busyAfter)
+  const aAgg = await aggregateEntity(c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.after, busyAfter, rollup)
   lap('aggAfter')
   progress(50, 'Aggregating After period...')
+  const bAll = bAgg.values
+  const aAll = aAgg.values
 
   const tableRows: unknown[] = []
   for (const kpi of req.kpis) {
@@ -1544,13 +1774,17 @@ async function handleQuery(event: IpcMainInvokeEvent, req: {
         delta,
         deltaPct,
         trend: trendOf(delta, kpi.direction),
+        // Population behind a median/percentile — absent for weighted KPIs and
+        // for the weighted roll-up, where there is no population to report.
+        nBefore: kpi.weighted ? undefined : bAgg.counts.get(scope),
+        nAfter: kpi.weighted ? undefined : aAgg.counts.get(scope),
       })
     }
   }
   lap('buildTable')
 
   const { overlaySeries, beforeHours, afterHours } = await buildOverlaySeries(
-    c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.before, req.after, busyBefore, busyAfter
+    c, req.scopeFilter, req.scopeSel, 'all', req.kpis, req.before, req.after, busyBefore, busyAfter, rollup
   )
   lap('overlay')
   progress(75, 'Building chart series...')
@@ -1577,12 +1811,31 @@ async function handleChartOverlay(_event: IpcMainInvokeEvent, req: {
   cluster: string
   before: { startTs: number; endTs: number }
   after: { startTs: number; endTs: number }
+  // (Daily/Busy-hour) optional; absent ⇒ every hour in the window.
+  granularity?: 'hourly' | 'daily'
+  dailyMode?: 'normal' | 'busyHour'
+  busyHourKpi?: KpiFormula | null
+  // (Cluster roll-up §41) must match the table, exactly as busy-hour must.
+  clusterRollup?: ClusterRollup
 }) {
   const c = getConn()
   req.scopeFilter = safeScope(req.scopeFilter)
   req.before = safeWin(req.before, 'before')
   req.after = safeWin(req.after, 'after')
-  const { overlaySeries } = await buildOverlaySeries(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.before, req.after)
+  const rollup = safeRollup(req.clusterRollup)
+  // Busy-hour mode has to narrow this re-aggregation too. Without it, changing
+  // the cluster chip would recompute the summary over all 24 hours while the
+  // table still shows peak-hour-only numbers. Busy hours are resolved on the
+  // ACTIVE cluster here (§28: "global over each one's own filter context").
+  let busyBefore: number[] | null = null
+  let busyAfter: number[] | null = null
+  if (req.granularity === 'daily' && req.dailyMode === 'busyHour' && req.busyHourKpi) {
+    busyBefore = await busyHoursForWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.busyHourKpi, req.before)
+    busyAfter = await busyHoursForWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.busyHourKpi, req.after)
+  }
+  const { overlaySeries } = await buildOverlaySeries(
+    c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.before, req.after, busyBefore, busyAfter, rollup
+  )
   return { overlaySeries }
 }
 
@@ -1610,16 +1863,19 @@ async function handleChartTimeline(_event: IpcMainInvokeEvent, req: {
   granularity?: 'hourly' | 'daily'
   dailyMode?: 'normal' | 'busyHour'
   busyHourKpi?: KpiFormula | null
+  // (Cluster roll-up §41) optional; absent ⇒ the weighted total.
+  clusterRollup?: ClusterRollup
 }) {
   const c = getConn()
   req.scopeFilter = safeScope(req.scopeFilter)
   req.range = safeWin(req.range, 'range')
+  const rollup = safeRollup(req.clusterRollup)
   const timelineData: Record<string, TimelineData> = {}
   if (!req.kpis.length) return { timelineData }
 
   // Hourly (legacy): one global-aggregate point per hour across the range.
   if (req.granularity !== 'daily') {
-    const perKpi = await aggregateHour(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.range)
+    const perKpi = await aggregateHour(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, req.range, null, rollup)
     for (const k of req.kpis) {
       const tsMap = perKpi.get(k.kpi_id) ?? new Map<number, number | null>()
       const labels = Array.from(tsMap.keys()).sort((a, b) => a - b)
@@ -1646,7 +1902,7 @@ async function handleChartTimeline(_event: IpcMainInvokeEvent, req: {
     if (busy && req.busyHourKpi) {
       tsFilter = await busyHoursForWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.busyHourKpi, win)
     }
-    const vals = await aggregateGlobalWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, win, tsFilter)
+    const vals = await aggregateGlobalWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, win, tsFilter, rollup)
     for (const k of req.kpis) perKpiDay[k.kpi_id].set(dayTs, vals.get(k.kpi_id) ?? null)
   }
   for (const k of req.kpis) {
@@ -1689,9 +1945,12 @@ async function handleChartDayCompare(_event: IpcMainInvokeEvent, req: {
   scopeSel: string[]
   cluster: string
   days: { startTs: number; endTs: number; label: string }[]
+  // (Cluster roll-up §41) optional; absent ⇒ the weighted total.
+  clusterRollup?: ClusterRollup
 }) {
   const c = getConn()
   req.scopeFilter = safeScope(req.scopeFilter)
+  const rollup = safeRollup(req.clusterRollup)
   const dayCompareData: Record<string, DayCompareData> = {}
   if (!req.kpis.length || !req.days.length) return { dayCompareData }
   req.days = req.days.map((d) => ({ ...d, startTs: finiteNum(d.startTs, 'day.startTs'), endTs: finiteNum(d.endTs, 'day.endTs') }))
@@ -1706,7 +1965,7 @@ async function handleChartDayCompare(_event: IpcMainInvokeEvent, req: {
     const perKpi = await aggregateHour(c, req.scopeFilter, req.scopeSel, req.cluster, req.kpis, {
       startTs: day.startTs,
       endTs: day.endTs,
-    })
+    }, null, rollup)
     for (const k of req.kpis) {
       const tsMap = perKpi.get(k.kpi_id) ?? new Map<number, number | null>()
       const data: (number | null)[] = new Array(24).fill(null)
@@ -1750,7 +2009,9 @@ function writeChunk(ws: fs.WriteStream, str: string): Promise<void> {
  * ~200 columns across IPC.
  *
  * Columns: Date (M/D/YYYY), Hour (0–23), CellName, eNodeB_ID, CI, then
- * Cluster_1..Cluster_N (all clusters the cell/eNodeB belongs to), then — when a
+ * Cluster_1..Cluster_N — the SAME columns as the Cell List file, position for
+ * position: Cluster_3 here is the cell's Cluster_3 there, and a column the Cell
+ * List left blank stays blank instead of pulling the next one over — then when a
  * Formula KPI file is loaded — one column per KPI formula (evaluated per row:
  * each row is its own single-row group via GROUP BY ALL, so SUM(x)/SUM(y) etc.
  * degenerate to the row's own values), then every counter column in the table.
@@ -1824,12 +2085,12 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   const kpiHeaders = kpis.map((k) => k.display_name || k.kpi_id)
 
   const metaHeaders = useCell
-    ? ['Date', 'Hour', 'CellName', 'eNodeB_ID', 'CI']
+    ? ['Date', 'Hour', 'CellName', 'eNodeB_ID', 'NE_Name', 'CI']
     : ['Date', 'Hour', 'eNodeB_ID', 'NE_Name']
   const clusterHeaders = Array.from({ length: nCl }, (_, i) => `Cluster_${i + 1}`)
   const header = [...metaHeaders, ...clusterHeaders, ...kpiHeaders, ...counters]
 
-  const baseCols = useCell ? ['ts', 'cell_name', 'enodeb_id', 'cell_id'] : ['ts', 'enodeb_id', 'ne_name']
+  const baseCols = useCell ? ['ts', 'cell_name', 'enodeb_id', 'enodeb_name', 'cell_id'] : ['ts', 'enodeb_id', 'ne_name']
   const table = useCell ? 'cell_counters' : 'enodeb_counters'
   const selectList = [...baseCols, ...counters].map(quoteIdent).join(', ')
 
@@ -1868,6 +2129,7 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
       const row = rows[i]
       const ts = Number(row.ts)
       const key = useCell ? `${str(row.enodeb_id)}|${str(row.cell_id)}` : str(row.enodeb_id)
+      // Positional: cls[j] is the Cell List's Cluster_{j+1} for this entity.
       const cls = clusterMap.get(key) ?? []
       // A cell/eNodeB outside every defined cluster is flagged in *all* cluster
       // columns as "Outside Cluster 1..N", so it is unmistakable in the export.
@@ -1876,7 +2138,7 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
         ? Array.from({ length: nCl }, (_, j) => `Outside Cluster ${j + 1}`)
         : Array.from({ length: nCl }, (_, j) => cls[j] ?? '')
       const meta = useCell
-        ? [fmtDate(ts), d_hour(ts), row.cell_name, row.enodeb_id, row.cell_id]
+        ? [fmtDate(ts), d_hour(ts), row.cell_name, row.enodeb_id, row.enodeb_name, row.cell_id]
         : [fmtDate(ts), d_hour(ts), row.enodeb_id, row.ne_name]
       const kpiVals = kpis.map((_, j) => {
         const v = cleanNumber(row[kpiAlias(j)])

@@ -246,6 +246,19 @@ export function DataTable({ rows, onExport }: { rows: TableRow[]; onExport: () =
               >
                 <td style={{ ...cell, fontSize: sz.sm, color: c.textSub, fontFamily: f.mono, whiteSpace: "nowrap" }}>
                   {row.scope}
+                  {/* Population behind a median/percentile (§41). A median over 4
+                      cells and one over 400 look identical in the value column
+                      but are not the same claim, and the two windows can differ
+                      because a cell with no rows is not in that window's set. */}
+                  {row.nBefore != null && (
+                    <div
+                      title={`Distribution taken over ${row.nBefore} cell(s) in Before and ${row.nAfter ?? 0} in After`}
+                      style={{ fontSize: sz.xs, color: c.textMuted }}
+                    >
+                      n {row.nBefore}
+                      {row.nAfter != null && row.nAfter !== row.nBefore ? ` → ${row.nAfter}` : ""}
+                    </div>
+                  )}
                 </td>
                 <td style={cell}>
                   <div style={{ fontSize: sz.sm, color: c.text, fontWeight: 500 }}>{row.kpiName}</div>

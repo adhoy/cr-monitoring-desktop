@@ -11,6 +11,7 @@ import type {
   TimeWindow,
   Granularity,
   DailyMode,
+  ClusterRollup,
   FileDialogKind,
   SaveDialogKind,
 } from '@/types'
@@ -49,6 +50,8 @@ export interface QueryParams {
   granularity?: Granularity
   dailyMode?: DailyMode
   busyHourKpi?: KpiFormula | null
+  /** Cluster roll-up (§41); only takes effect at scopeFilter='cluster'. */
+  clusterRollup?: ClusterRollup
 }
 
 export interface QueryResult {
@@ -121,6 +124,12 @@ class IpcClient {
     cluster: string
     before: TimeWindow
     after: TimeWindow
+    // Busy-hour mode must narrow this re-aggregation the same way the table is.
+    granularity?: Granularity
+    dailyMode?: DailyMode
+    busyHourKpi?: KpiFormula | null
+    // …and so must the cluster roll-up, for the same reason (§39/§41).
+    clusterRollup?: ClusterRollup
   }): Promise<{ overlaySeries: OverlaySeriesMap }> {
     const res = await window.electronAPI.chartOverlay({ requestId: crypto.randomUUID(), ...params })
     return res as { overlaySeries: OverlaySeriesMap }
@@ -135,6 +144,7 @@ class IpcClient {
     granularity?: Granularity
     dailyMode?: DailyMode
     busyHourKpi?: KpiFormula | null
+    clusterRollup?: ClusterRollup
   }): Promise<{ timelineData: TimelineDataMap }> {
     const res = await window.electronAPI.chartTimeline({ requestId: crypto.randomUUID(), ...params })
     return res as { timelineData: TimelineDataMap }
@@ -146,6 +156,7 @@ class IpcClient {
     scopeSel: string[]
     cluster: string
     days: { startTs: number; endTs: number; label: string }[]
+    clusterRollup?: ClusterRollup
   }): Promise<{ dayCompareData: DayCompareDataMap }> {
     const res = await window.electronAPI.chartDayCompare({ requestId: crypto.randomUUID(), ...params })
     return res as { dayCompareData: DayCompareDataMap }

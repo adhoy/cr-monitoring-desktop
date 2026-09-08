@@ -76,7 +76,9 @@ export default function App() {
                 </div>
               )}
 
-              {(s.viewMode === "chart" || split) && (
+              {/* "trend" is the same chart surface with the Before/After framing
+                  stripped out (§42) — same panels, same modes, no annotations. */}
+              {(s.viewMode === "chart" || s.viewMode === "trend" || split) && (
                 <div
                   style={{
                     flex: 1,
@@ -87,7 +89,7 @@ export default function App() {
                     minHeight: 0,
                   }}
                 >
-                  <KPIChart />
+                  <KPIChart plain={s.viewMode === "trend"} />
                 </div>
               )}
             </div>

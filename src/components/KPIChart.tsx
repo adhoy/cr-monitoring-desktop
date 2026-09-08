@@ -331,11 +331,6 @@ function SeriesDot({ color }: { color: string }) {
   );
 }
 
-const avg = (arr?: (number | null)[]) => {
-  const v = (arr ?? []).filter((x): x is number => x != null);
-  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
-};
-
 type YDomain = [number | "auto", number | "auto"];
 
 /** Round a raw [min,max] outward to padded, "nice" bounds for readable ticks. */
@@ -492,7 +487,12 @@ function ChartTypeSelect({ value, onChange }: { value: ChartType; onChange: (t: 
  * exactly domMin..domMax, so an `objectBoundingBox` gradient paints them
  * correctly. Bars are one <rect> per point, and that same gradient would be
  * squeezed into each bar individually — every bar would come out an identical
- * mini-rainbow. Bars therefore get a flat per-point <Cell> fill from `colorAt`. */
+ * mini-rainbow. Bars therefore get a flat per-point <Cell> fill from `colorAt`.
+ *
+ *   PLAIN (Trend view, §42): no period framing at all — no bands, no labels, no
+ *     gradient. A single series is drawn flat in chartA, so the mark encodes the
+ *     data and nothing else. Dual mode is unaffected apart from losing the
+ *     bands, since its colours already meant "KPI 1 / KPI 2". */
 function TimelineChart({
   data,
   data2,
@@ -503,6 +503,7 @@ function TimelineChart({
   beforeWin,
   afterWin,
   daily,
+  plain,
 }: {
   data: TimelineData;
   /** Second KPI, drawn against a right-hand axis. Absent = single-series panel. */
@@ -515,6 +516,8 @@ function TimelineChart({
   afterWin: TimeWindow | null;
   /** Daily granularity: x-axis ticks/tooltip show dates (1 point per day). */
   daily?: boolean;
+  /** Trend view: drop the Before/After bands, labels and period colouring. */
+  plain?: boolean;
 }) {
   const uid = useId().replace(/[:]/g, "");
   const gradId = "tl-" + uid;
@@ -558,8 +561,11 @@ function TimelineChart({
     const x2 = Math.min(w.endTs, domMax);
     return x2 > x1 ? [x1, x2] : null;
   };
-  const bBand = clampBand(beforeWin);
-  const aBand = clampBand(afterWin);
+  // The Trend view has no periods to mark, so both bands collapse to null — the
+  // ReferenceAreas, the hatch patterns and the gradient stops all fall away with
+  // them, and the mark below is painted flat instead.
+  const bBand = plain ? null : clampBand(beforeWin);
+  const aBand = plain ? null : clampBand(afterWin);
 
   // Gradient stops along the line's bounding box (which spans exactly
   // domMin..domMax), giving hard colour edges at each window's start/end.
@@ -631,6 +637,7 @@ function TimelineChart({
               135° mirror, tone-on-tone. Direction carries "Before vs After"
               without spending any colour, which the two series now own. */}
           {dual &&
+            !plain &&
             ([
               [hatchB, 45],
               [hatchA, 135],
@@ -722,7 +729,7 @@ function TimelineChart({
             label={dual ? { value: "AFTER", position: "insideTopLeft", fill: rc.textMuted, fontSize: 9 } : undefined}
           />
         )}
-        {renderMark("value", type, "left", data.name, dual ? rc.chartA : undefined)}
+        {renderMark("value", type, "left", data.name, dual || plain ? rc.chartA : undefined)}
         {dual && data2 && renderMark("value2", type2, "right", data2.name, rc.chartB)}
       </ComposedChart>
     </ResponsiveContainer>
@@ -803,6 +810,7 @@ function ChartPanel({
   size,
   onResize,
   onResetSize,
+  plain,
 }: {
   id: string;
   kpiId: string;
@@ -817,6 +825,8 @@ function ChartPanel({
   size?: PanelSize;
   onResize: (id: string, w: number, h: number) => void;
   onResetSize: (id: string) => void;
+  /** Trend view: no Before/After pills in the header, no bands in the plot. */
+  plain?: boolean;
 }) {
   const { formulas, selKPIs, chartMode, displayOverlay, timelineDataMap, dayCompareDataMap, beforeRange, afterRange, granularity, updatePanel, updatePanelKpi2, removePanel } =
     useAppStore();
@@ -884,9 +894,13 @@ function ChartPanel({
   const timelineData2 = dual && kpiId2 ? timelineDataMap[kpiId2] : undefined;
   const seriesData2 = dual && kpiId2 ? displayOverlay[kpiId2] : undefined;
 
-  const bAvg = avg(seriesData?.beforeData);
-  const aAvg = avg(seriesData?.afterData);
-  const diff = bAvg != null && aAvg != null ? aAvg - bAvg : null;
+  // Window aggregates straight from the engine — the SAME number the table row
+  // shows. Do NOT go back to averaging beforeData/afterData: the flat mean of
+  // per-hour points weights every hour equally, so for a ratio KPI it drifts
+  // away from the table (a 10-packet hour counting as much as a 9000-packet one).
+  const bAgg = seriesData?.beforeAgg ?? null;
+  const aAgg = seriesData?.afterAgg ?? null;
+  const diff = bAgg != null && aAgg != null ? aAgg - bAgg : null;
   const unit = seriesData?.unit ?? timelineData?.unit ?? dayCompareData?.unit ?? "";
   const fmtV = (v: number | null) => (v == null ? "—" : `${v.toFixed(2)}${unitSuffix(unit)}`);
   const fmtD = (v: number | null) => {
@@ -896,9 +910,9 @@ function ChartPanel({
   };
 
   // Same Before→After delta for the right-axis KPI, formatted with its own unit.
-  const bAvg2 = avg(seriesData2?.beforeData);
-  const aAvg2 = avg(seriesData2?.afterData);
-  const diff2 = bAvg2 != null && aAvg2 != null ? aAvg2 - bAvg2 : null;
+  const bAgg2 = seriesData2?.beforeAgg ?? null;
+  const aAgg2 = seriesData2?.afterAgg ?? null;
+  const diff2 = bAgg2 != null && aAgg2 != null ? aAgg2 - bAgg2 : null;
   const unit2 = seriesData2?.unit ?? timelineData2?.unit ?? "";
   const fmtD2 = (v: number | null) => {
     if (v == null) return "—";
@@ -1027,15 +1041,16 @@ function ChartPanel({
         )}
 
         {/* Single: the full Before/After/Δ trio. Dual: one Δ per KPI, since six
-            pills would crowd out everything else in the header. */}
-        {chartMode === "timeline" && seriesData && !dual && (
+            pills would crowd out everything else in the header. The Trend view
+            shows neither — the whole point of it is a chart with no B/A read-out. */}
+        {!plain && chartMode === "timeline" && seriesData && !dual && (
           <div style={{ display: "flex", gap: sp.xs, alignItems: "center", flexWrap: "wrap" }}>
-            <StatPill label="Before" value={fmtV(bAvg)} color={rc.chartA} />
-            <StatPill label="After" value={fmtV(aAvg)} color={rc.chartB} />
+            <StatPill label="Before" value={fmtV(bAgg)} color={rc.chartA} />
+            <StatPill label="After" value={fmtV(aAgg)} color={rc.chartB} />
             <StatPill label="Δ" value={fmtD(diff)} bold color={diff == null ? c.ntrl : diff > 0 ? c.pos : c.neg} />
           </div>
         )}
-        {chartMode === "timeline" && dual && (
+        {!plain && chartMode === "timeline" && dual && (
           <div style={{ display: "flex", gap: sp.xs, alignItems: "center", flexWrap: "wrap" }}>
             {seriesData && <StatPill label="Δ₁" value={fmtD(diff)} bold color={rc.chartA} />}
             {seriesData2 && <StatPill label="Δ₂" value={fmtD2(diff2)} bold color={rc.chartB} />}
@@ -1148,6 +1163,7 @@ function ChartPanel({
             beforeWin={beforeWin}
             afterWin={afterWin}
             daily={granularity === "daily"}
+            plain={plain}
           />
         ) : null}
       </div>
@@ -1178,8 +1194,12 @@ function ChartPanel({
   );
 }
 
-/* ── KPIChart (multi-panel) ──────────────────────────────── */
-export function KPIChart() {
+/* ── KPIChart (multi-panel) ──────────────────────────────────
+ * `plain` is the Trend view (§42): identical toolbar, panels, modes and data —
+ * only the Before/After annotations are dropped. It shares the store's panel
+ * set with the Chart view on purpose, so the layout you build in one is the one
+ * you get in the other; the per-panel size/mark state is local either way. */
+export function KPIChart({ plain = false }: { plain?: boolean }) {
   const { chartPanels, chartMode, theme, setChartMode, addPanel } = useAppStore();
   const rc = useColors(theme);
   const [yFit, setYFit] = useState(true);
@@ -1280,6 +1300,7 @@ export function KPIChart() {
             size={sizes[panel.id]}
             onResize={handleResize}
             onResetSize={handleResetSize}
+            plain={plain}
           />
         ))}
       </div>

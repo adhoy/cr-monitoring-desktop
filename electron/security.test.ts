@@ -7,6 +7,8 @@ import {
   finiteNum,
   safeWin,
   safeScope,
+  safeRollup,
+  rollupExpr,
   csvEsc,
   safeCsvName,
 } from './security'
@@ -321,5 +323,56 @@ describe('safeCsvName', () => {
     expect(safeCsvName('...', 'fallback.csv')).toBe('fallback.csv')
     expect(safeCsvName(null, 'fallback.csv')).toBe('fallback.csv')
     expect(safeCsvName(undefined, 'fallback.csv')).toBe('fallback.csv')
+  })
+})
+
+
+/* ------------------------------------------------------------------ */
+/* safeRollup / rollupExpr — cluster roll-up enum → SQL (§41)          */
+/* ------------------------------------------------------------------ */
+
+describe('safeRollup', () => {
+  it('accepts the four known roll-ups', () => {
+    expect(safeRollup('weighted')).toBe('weighted')
+    expect(safeRollup('median')).toBe('median')
+    expect(safeRollup('p10')).toBe('p10')
+    expect(safeRollup('p90')).toBe('p90')
+  })
+
+  it('falls back to the weighted total for anything else', () => {
+    // Falling back to `weighted` — the pre-§41 behaviour — is the safe default:
+    // an unrecognised value can only make the app behave as it always did.
+    for (const bad of ['p50', 'MEDIAN', '', null, undefined, 0, {}, []]) {
+      expect(safeRollup(bad)).toBe('weighted')
+    }
+  })
+
+  it('does not let an IPC string choose the aggregate function', () => {
+    // The attack this closes: if the roll-up name reached SQL as text, a payload
+    // like this would be a second injection sink alongside the formula column.
+    // It is a lookup key, never a fragment — an unknown key is simply not one.
+    expect(safeRollup("median(x) FROM t; COPY (SELECT 1) TO 'pwn.csv'; --")).toBe('weighted')
+  })
+})
+
+describe('rollupExpr', () => {
+  it('emits the fixed statistic for each roll-up', () => {
+    expect(rollupExpr('median', 'k0')).toBe('median(k0)')
+    expect(rollupExpr('p10', 'k1')).toBe('quantile_cont(k1, 0.1)')
+    expect(rollupExpr('p90', 'k2')).toBe('quantile_cont(k2, 0.9)')
+  })
+
+  it('refuses to build an outer aggregate for the weighted roll-up', () => {
+    // "weighted" means there is no second level at all; silently emitting one
+    // would wrap an already-pooled value in a median over a single row.
+    expect(() => rollupExpr('weighted', 'k0')).toThrow()
+  })
+
+  it('does NOT widen the formula allowlist', () => {
+    // median/quantile_cont are generated here, on internal `kN` aliases only.
+    // A user formula naming them must still be rejected (§29), or the roll-up
+    // would have quietly opened a door the allowlist exists to keep shut.
+    expect(isSafeQuotedFormula('median("a")')).toBe(false)
+    expect(isSafeQuotedFormula('quantile_cont("a", 0.5)')).toBe(false)
   })
 })

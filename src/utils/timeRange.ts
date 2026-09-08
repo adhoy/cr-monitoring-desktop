@@ -88,6 +88,31 @@ export function tsToDtLocal(ts: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/**
+ * Shift a `datetime-local` value by whole CALENDAR days, keeping the wall-clock
+ * time. Used by the Before/After auto mode: "After starts 30 Aug 13:00" ⇒
+ * "Before starts 23 Aug 13:00".
+ *
+ * Calendar arithmetic, not `ts ± n × 86_400_000`: across a DST boundary the
+ * fixed-millisecond version lands an hour off, and the whole point here is that
+ * the clock time the user picked is the thing that stays put.
+ */
+export function shiftDaysLocal(value: string, days: number): string {
+  const ts = dtLocalToTs(value);
+  if (ts == null) return "";
+  const d = new Date(ts);
+  const shifted = new Date(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate() + days,
+    d.getHours(),
+    d.getMinutes(),
+    0,
+    0
+  );
+  return Number.isNaN(shifted.getTime()) ? "" : tsToDtLocal(shifted.getTime());
+}
+
 /* ------------------------------------------------------------------ */
 /* Day helpers (Day-Compare chart mode)                                */
 /* ------------------------------------------------------------------ */

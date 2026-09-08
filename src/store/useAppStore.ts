@@ -11,12 +11,14 @@ import type {
   DayCompareDataMap,
   Granularity,
   DailyMode,
+  RangeMode,
+  ClusterRollup,
 } from "@/types";
 import type { Theme } from "@/design/tokens";
 import { parseCellList, parseKpiFormulas, autoKpiFormulas, aggSql } from "@/utils/configFiles";
 import { validateKpiFormulas } from "@/utils/formulaValidation";
 import { kpiMissingMap } from "@/utils/kpiCoverage";
-import { dtWindow, dtLocalToTs, tsToDtLocal, dayStartOf, dayEndOf, dayLabel } from "@/utils/timeRange";
+import { dtWindow, dtLocalToTs, tsToDtLocal, shiftDaysLocal, dayStartOf, dayEndOf, dayLabel } from "@/utils/timeRange";
 import { generateDemoCsv, DEMO_FORMULAS } from "@/utils/demoData";
 import { getIpcClient } from "@/ipc/ipcClient";
 
@@ -27,6 +29,18 @@ interface FileInfo {
 interface DateRange {
   start: string;
   end: string;
+}
+/**
+ * Default look-back for `RangeMode` "auto": the same weekday one week earlier —
+ * the usual before/after baseline for network KPIs, since it holds the weekday
+ * traffic shape fixed. In auto mode the Before inputs are read-only, so there is
+ * exactly one source of truth and no contradictory state to reconcile.
+ */
+const DEFAULT_OFFSET_DAYS = 7;
+
+/** Before = After shifted back `days` calendar days (wall-clock time kept). */
+function derivedBefore(after: DateRange, days: number): DateRange {
+  return { start: shiftDaysLocal(after.start, -days), end: shiftDaysLocal(after.end, -days) };
 }
 interface ChartPanel {
   id: string;
@@ -39,7 +53,14 @@ interface ChartPanel {
   kpiId2?: string | null;
 }
 type AppState = "empty" | "parsing" | "ready" | "calculating" | "results" | "error";
-type ViewMode = "table" | "chart" | "split";
+/**
+ * `trend` is the same chart surface as `chart`, drawn without any Before/After
+ * framing — no period bands, no BEFORE/AFTER labels, no Before/After/Δ pills
+ * (§42). It deliberately shares `chartPanels`/`chartMode`/`timelineRange` with
+ * `chart`: the two views differ only in what they annotate, so a panel set-up
+ * made in one is the one you want when you switch to the other.
+ */
+type ViewMode = "table" | "chart" | "split" | "trend";
 type ChartMode = "timeline" | "dayCompare";
 
 let _panelCtr = 0;
@@ -92,6 +113,10 @@ interface Store {
   // Config
   beforeRange: DateRange;
   afterRange: DateRange;
+  /** Manual vs. auto-derived Before window (see RangeMode). */
+  rangeMode: RangeMode;
+  /** Calendar days Before sits behind After when `rangeMode === "auto"`. */
+  autoOffsetDays: number;
   timelineRange: DateRange;
   /** Selected day-start ts (local midnight) for the Day-Compare chart mode. */
   selDays: number[];
@@ -106,6 +131,12 @@ interface Store {
   dailyMode: DailyMode;
   /** Reference KPI id whose per-day peak defines the busy hour. */
   busyHourKpiId: string;
+  /**
+   * How a cluster row summarises its cells (§41). `weighted` is the historical
+   * pooled total; median/p10/p90 describe the spread across cells instead.
+   * Only takes effect at `scopeFilter === "cluster"`.
+   */
+  clusterRollup: ClusterRollup;
 
   // Results
   tableRows: TableRow[];
@@ -145,6 +176,8 @@ interface Store {
   loadDemo: () => Promise<void>;
   setBeforeRange: (field: "start" | "end", v: string) => void;
   setAfterRange: (field: "start" | "end", v: string) => void;
+  setRangeMode: (mode: RangeMode) => void;
+  setAutoOffsetDays: (days: number) => void;
   setTimelineRange: (field: "start" | "end", v: string) => void;
   /** Replace the set of days compared in the Day-Compare chart mode. */
   setSelDays: (days: number[]) => void;
@@ -161,6 +194,10 @@ interface Store {
   setBusyHourKpi: (kpiId: string) => void;
   /** Change the aggregation operator of one auto-generated KPI (no-formula mode). */
   setKpiAgg: (kpiId: string, agg: AggOp) => void;
+  /** Switch the cluster roll-up; re-applies when already showing results. */
+  setClusterRollup: (v: ClusterRollup) => void;
+  /** Pin one KPI to the weighted total (or release it) under a distribution roll-up. */
+  setKpiWeighted: (kpiId: string, weighted: boolean) => void;
   /** Phase 1: stream + enrich the counter files into the worker (no aggregation). */
   parseFiles: () => Promise<void>;
   /** Phase 2: aggregate KPIs over the configured ranges (re-runnable without re-parse). */
@@ -196,6 +233,21 @@ function prevAggOf(formulas: KpiFormula[]): Record<string, AggOp> {
   return m;
 }
 
+/**
+ * Re-apply the user's weighted/distribution overrides after auto KPIs are
+ * rebuilt (§41). Same intent as `prevAggOf`: a re-parse must not silently throw
+ * away a classification the user corrected by hand — the name heuristic would
+ * quietly reinstate its own answer and the numbers would move without a cause
+ * the user can see. Keyed on the source counter, which survives the rebuild.
+ */
+function keepWeightedOverrides(next: KpiFormula[], prev: KpiFormula[]): KpiFormula[] {
+  const byCounter = new Map<string, boolean>();
+  for (const f of prev) if (f.auto && f.counter) byCounter.set(f.counter, !!f.weighted);
+  return next.map((f) =>
+    f.counter && byCounter.has(f.counter) ? { ...f, weighted: byCounter.get(f.counter) } : f
+  );
+}
+
 export const useAppStore = create<Store>((set, get) => ({
   appState: "empty",
   loadStep: 0,
@@ -228,6 +280,8 @@ export const useAppStore = create<Store>((set, get) => ({
 
   beforeRange: { start: "2025-01-15T00:00", end: "2025-01-15T23:00" },
   afterRange: { start: "2025-01-16T00:00", end: "2025-01-16T23:00" },
+  rangeMode: "manual",
+  autoOffsetDays: DEFAULT_OFFSET_DAYS,
   timelineRange: { start: "2025-01-15T00:00", end: "2025-01-16T23:00" },
   selDays: [],
   scopeFilter: "cluster",
@@ -238,6 +292,7 @@ export const useAppStore = create<Store>((set, get) => ({
   granularity: "hourly",
   dailyMode: "normal",
   busyHourKpiId: "",
+  clusterRollup: "weighted",
 
   tableRows: [],
   overlaySeries: {},
@@ -333,7 +388,7 @@ export const useAppStore = create<Store>((set, get) => ({
       // the formula, so no re-parse is needed); otherwise clear and wait.
       const s = get();
       if (s.parsed && s.counterColumns.length) {
-        const auto = autoKpiFormulas(s.counterColumns, prevAggOf(s.formulas));
+        const auto = keepWeightedOverrides(autoKpiFormulas(s.counterColumns, prevAggOf(s.formulas)), s.formulas);
         set({ formulas: auto, selKPIs: auto.slice(0, 15).map((k) => k.kpi_id) });
       } else {
         set({ formulas: [], selKPIs: [] });
@@ -409,8 +464,27 @@ export const useAppStore = create<Store>((set, get) => ({
     if (get().parsed) await get().calculate();
   },
 
+  // Manual mode: Before is edited directly. Auto mode: the Before inputs are
+  // disabled, so this only ever runs from the manual path.
   setBeforeRange: (field, v) => set((s) => ({ beforeRange: { ...s.beforeRange, [field]: v } })),
-  setAfterRange: (field, v) => set((s) => ({ afterRange: { ...s.afterRange, [field]: v } })),
+  setAfterRange: (field, v) =>
+    set((s) => {
+      const afterRange = { ...s.afterRange, [field]: v };
+      return s.rangeMode === "auto"
+        ? { afterRange, beforeRange: derivedBefore(afterRange, s.autoOffsetDays) }
+        : { afterRange };
+    }),
+  // Switching to auto re-derives immediately, so the panel never shows a stale
+  // hand-typed Before under an "Auto" label.
+  setRangeMode: (mode) =>
+    set((s) => (mode === "auto" ? { rangeMode: mode, beforeRange: derivedBefore(s.afterRange, s.autoOffsetDays) } : { rangeMode: mode })),
+  setAutoOffsetDays: (days) =>
+    set((s) => {
+      const autoOffsetDays = Math.min(Math.max(Math.round(days) || 1, 1), 365);
+      return s.rangeMode === "auto"
+        ? { autoOffsetDays, beforeRange: derivedBefore(s.afterRange, autoOffsetDays) }
+        : { autoOffsetDays };
+    }),
   setTimelineRange: (field, v) => {
     set((s) => ({ timelineRange: { ...s.timelineRange, [field]: v } }));
     if (get().chartMode === "timeline") void refreshTimeline(get, set);
@@ -451,6 +525,20 @@ export const useAppStore = create<Store>((set, get) => ({
           : f
       ),
     })),
+
+  // Same contract as the granularity toggles above: the roll-up drives the table
+  // AND the chart, so re-run Calculate rather than let the two disagree (§39).
+  setClusterRollup: (v) => {
+    set({ clusterRollup: v });
+    if (get().appState === "results" && get().scopeFilter === "cluster") void get().calculate();
+  },
+  setKpiWeighted: (kpiId, weighted) => {
+    set((s) => ({ formulas: s.formulas.map((f) => (f.kpi_id === kpiId ? { ...f, weighted } : f)) }));
+    const s = get();
+    if (s.appState === "results" && s.scopeFilter === "cluster" && s.clusterRollup !== "weighted") {
+      void s.calculate();
+    }
+  },
 
   // ── Phase 1: PARSE ──────────────────────────────────────────────────────
   parseFiles: async () => {
@@ -527,8 +615,15 @@ export const useAppStore = create<Store>((set, get) => ({
         // Keep both periods non-empty and non-overlapping.
         if (midH <= minH) midH = minH + HOUR;
         if (midH >= maxH) midH = maxH - HOUR;
-        patch.beforeRange = { start: tsToDtLocal(minH), end: tsToDtLocal(midH) };
         patch.afterRange = { start: tsToDtLocal(midH + HOUR), end: tsToDtLocal(maxH) };
+        // Auto mode keeps its own rule (After − N days) rather than the split,
+        // so the ranges the user sees always match the toggle they picked. The
+        // derived window can land before the data starts (short dataset, long
+        // offset); the sidebar flags that instead of silently re-splitting.
+        patch.beforeRange =
+          get().rangeMode === "auto"
+            ? derivedBefore(patch.afterRange, get().autoOffsetDays)
+            : { start: tsToDtLocal(minH), end: tsToDtLocal(midH) };
         patch.timelineRange = { start: tsToDtLocal(minH), end: tsToDtLocal(maxH) };
       }
 
@@ -539,7 +634,7 @@ export const useAppStore = create<Store>((set, get) => ({
       // KPIs are pre-selected to keep the table/charts light; all remain in the
       // panel. Operators the user already picked survive the re-parse.
       if (!s.files.formula) {
-        const auto = autoKpiFormulas(res.counterColumns, prevAggOf(s.formulas));
+        const auto = keepWeightedOverrides(autoKpiFormulas(res.counterColumns, prevAggOf(s.formulas)), s.formulas);
         patch.formulas = auto;
         patch.selKPIs = auto.slice(0, 15).map((k) => k.kpi_id);
         s.log("info", `No Formula file — generated ${auto.length} KPI(s) from counter columns.`);
@@ -612,6 +707,7 @@ export const useAppStore = create<Store>((set, get) => ({
           granularity: s.granularity,
           dailyMode: s.dailyMode,
           busyHourKpi,
+          clusterRollup: s.clusterRollup,
         },
         (progress, stage) => set({ queryProgress: progress, queryStage: stage })
       );
@@ -723,6 +819,11 @@ async function refreshOverlay(get: GetFn, set: SetFn) {
       cluster: s.activeCluster,
       before: { startTs: before.startTs, endTs: before.endTs },
       after: { startTs: after.startTs, endTs: after.endTs },
+      // Keep the re-aggregation on the same hours the table used.
+      granularity: s.granularity,
+      dailyMode: s.dailyMode,
+      busyHourKpi: busyRefOf(s),
+      clusterRollup: s.clusterRollup,
     });
     set({ displayOverlay: res.overlaySeries });
   } catch {
@@ -755,6 +856,7 @@ async function refreshTimeline(get: GetFn, set: SetFn) {
       granularity: s.granularity,
       dailyMode: s.dailyMode,
       busyHourKpi,
+      clusterRollup: s.clusterRollup,
     });
     set({ timelineDataMap: res.timelineData });
   } catch {
@@ -780,6 +882,7 @@ async function refreshDayCompare(get: GetFn, set: SetFn) {
       scopeSel: scopeSelOf(s),
       cluster: s.activeCluster,
       days,
+      clusterRollup: s.clusterRollup,
     });
     set({ dayCompareDataMap: res.dayCompareData });
   } catch {

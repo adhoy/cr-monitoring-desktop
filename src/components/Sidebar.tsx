@@ -3,8 +3,9 @@ import { T } from "@/design/tokens";
 import { useAppStore } from "@/store/useAppStore";
 import { getIpcClient } from "@/ipc/ipcClient";
 import { kpiMissingMap } from "@/utils/kpiCoverage";
-import { AGG_OPS } from "@/utils/configFiles";
-import type { AggOp, DailyMode, FileDialogKind, Granularity, KpiFormula, ScopeFilter } from "@/types";
+import { AGG_OPS, percentileTail } from "@/utils/configFiles";
+import { dtLocalToTs } from "@/utils/timeRange";
+import type { AggOp, ClusterRollup, DailyMode, FileDialogKind, Granularity, KpiFormula, RangeMode, ScopeFilter } from "@/types";
 
 /** Open the native CSV file dialog for one file role and return chosen paths (or []). */
 async function pickCsvPaths(kind: FileDialogKind): Promise<string[]> {
@@ -196,6 +197,17 @@ function MultiFileZone({
 }
 
 /* ── DateHourRange ───────────────────────────────────────── */
+/**
+ * The store holds "YYYY-MM-DDTHH:MM"; these helpers split it into the two
+ * controls the panel actually shows.
+ */
+const dayOf = (v: string) => (v ? v.slice(0, 10) : "");
+const hourOf = (v: string) => (v && v.length >= 13 ? v.slice(11, 13) : "00");
+const joinDayHour = (day: string, hour: string) => (day ? `${day}T${hour}:00` : "");
+
+/** 00:00 … 23:00 — a plain select, so the hour reads the same in every locale. */
+const HOURS = Array.from({ length: 24 }, (_, h) => String(h).padStart(2, "0"));
+
 function DateHourRange({
   label,
   color,
@@ -205,6 +217,8 @@ function DateHourRange({
   onEndChange,
   maxEnd,
   daily,
+  disabled,
+  badge,
 }: {
   label: string;
   color: string;
@@ -215,76 +229,167 @@ function DateHourRange({
   maxEnd?: string;
   /** Day-level mode: show date-only inputs; start snaps to 00:00, end to 23:00. */
   daily?: boolean;
+  /** Read-only (the Before window while `rangeMode === "auto"`). */
+  disabled?: boolean;
+  /** Small tag next to the label, e.g. the auto-mode offset. */
+  badge?: string;
 }) {
-  // The store always holds "YYYY-MM-DDTHH:MM"; in daily mode we expose only the
-  // date part and pin the time (start→00:00, end→23:00) so each window covers
-  // whole days. `dayOf` extracts the date; the maxEnd bound is also date-only.
-  const dayOf = (v: string) => (v ? v.slice(0, 10) : "");
+  // Hour granularity is what the engine works in (dtWindow floors to the hour),
+  // so the picker is a date + an hour — never a datetime-local. That also pins
+  // the display to 24-hour: `datetime-local` renders AM/PM under an en-US
+  // locale, which is not how anyone reads a network KPI window.
   const dtStyle: CSSProperties = {
     fontFamily: f.mono,
     fontSize: sz.xs,
-    color: c.text,
-    background: c.surface2,
+    color: disabled ? c.textMuted : c.text,
+    background: disabled ? c.surface : c.surface2,
     border: `1px solid ${c.border}`,
     borderRadius: r.md,
     padding: "4px 5px",
     outline: "none",
     width: "100%",
-    cursor: "pointer",
+    cursor: disabled ? "not-allowed" : "pointer",
   };
+  const hourStyle: CSSProperties = { ...dtStyle, width: "72px", flexShrink: 0 };
   const rowSt: CSSProperties = { display: "flex", alignItems: "center", gap: sp.xs };
   const lblSt: CSSProperties = { fontSize: sz.xs, color: c.textMuted, width: "28px", flexShrink: 0, fontFamily: f.mono };
+
+  /** One "From"/"To" line: date + hour (or date alone in daily mode). */
+  const line = (
+    caption: string,
+    value: string,
+    onChange: (v: string) => void,
+    dailyHour: string,
+    bounds: { min?: string; max?: string }
+  ) => (
+    <div style={rowSt}>
+      <span style={lblSt}>{caption}</span>
+      <input
+        type="date"
+        value={dayOf(value)}
+        min={bounds.min || undefined}
+        max={bounds.max || undefined}
+        disabled={disabled}
+        onChange={(e) =>
+          onChange(joinDayHour(e.target.value, daily ? dailyHour : hourOf(value)))
+        }
+        style={dtStyle}
+      />
+      {!daily && (
+        <select
+          value={hourOf(value)}
+          disabled={disabled}
+          onChange={(e) => onChange(joinDayHour(dayOf(value), e.target.value))}
+          style={hourStyle}
+          aria-label={`${label} ${caption} hour`}
+        >
+          {HOURS.map((h) => (
+            <option key={h} value={h}>
+              {h}:00
+            </option>
+          ))}
+        </select>
+      )}
+    </div>
+  );
 
   return (
     <div style={{ padding: `0 ${sp.lg} ${sp.md}` }}>
       <div style={{ display: "flex", alignItems: "center", gap: sp.xs, marginBottom: sp.sm }}>
         <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: color, flexShrink: 0 }} />
         <span style={{ fontSize: sz.xs, color: c.textSub, fontWeight: 600 }}>{label}</span>
+        {badge && (
+          <span
+            style={{
+              fontSize: "10px",
+              fontFamily: f.mono,
+              color: c.textMuted,
+              background: c.surface2,
+              border: `1px solid ${c.border}`,
+              borderRadius: r.sm,
+              padding: "1px 5px",
+            }}
+          >
+            {badge}
+          </span>
+        )}
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: sp.xs }}>
-        <div style={rowSt}>
-          <span style={lblSt}>From</span>
-          {daily ? (
-            <input
-              type="date"
-              value={dayOf(start)}
-              max={dayOf(end) || dayOf(maxEnd ?? "") || undefined}
-              onChange={(e) => onStartChange(e.target.value ? `${e.target.value}T00:00` : "")}
-              style={dtStyle}
-            />
-          ) : (
-            <input
-              type="datetime-local"
-              value={start}
-              max={end || maxEnd || undefined}
-              onChange={(e) => onStartChange(e.target.value)}
-              style={dtStyle}
-            />
-          )}
-        </div>
-        <div style={rowSt}>
-          <span style={lblSt}>To</span>
-          {daily ? (
-            <input
-              type="date"
-              value={dayOf(end)}
-              min={dayOf(start) || undefined}
-              max={dayOf(maxEnd ?? "") || undefined}
-              onChange={(e) => onEndChange(e.target.value ? `${e.target.value}T23:00` : "")}
-              style={dtStyle}
-            />
-          ) : (
-            <input
-              type="datetime-local"
-              value={end}
-              min={start || undefined}
-              max={maxEnd || undefined}
-              onChange={(e) => onEndChange(e.target.value)}
-              style={dtStyle}
-            />
-          )}
-        </div>
+        {line("From", start, onStartChange, "00", { max: dayOf(end) || dayOf(maxEnd ?? "") })}
+        {line("To", end, onEndChange, "23", { min: dayOf(start), max: dayOf(maxEnd ?? "") })}
       </div>
+    </div>
+  );
+}
+
+/* ── RangeModePanel ──────────────────────────────────────── */
+/**
+ * Manual vs. auto Before window. In auto mode Before is not typed at all — it
+ * is After shifted back N calendar days, which is how a week-on-week (or
+ * day-on-day) KPI comparison is actually specified: "same hours, N days ago".
+ */
+function RangeModePanel({
+  mode,
+  offsetDays,
+  onMode,
+  onOffsetDays,
+}: {
+  mode: RangeMode;
+  offsetDays: number;
+  onMode: (v: RangeMode) => void;
+  onOffsetDays: (v: number) => void;
+}) {
+  // The field commits on every keystroke that parses, so the derived Before
+  // updates live and can never be left behind by a value the user typed but
+  // never blurred. The raw text is kept in a draft meanwhile: a half-typed
+  // "1" on the way to "14" must not be clamped, and an empty field has to stay
+  // empty long enough to retype. Blur drops the draft, snapping the display
+  // back to the committed (clamped) number.
+  const [draft, setDraft] = useState<string | null>(null);
+  const shown = draft ?? String(offsetDays);
+
+  return (
+    <div style={{ padding: `0 ${sp.lg} ${sp.md}` }}>
+      <Segmented<RangeMode>
+        options={[
+          { id: "manual", label: "Manual" },
+          { id: "auto", label: "Auto" },
+        ]}
+        value={mode}
+        onChange={onMode}
+      />
+      {mode === "auto" && (
+        <div style={{ display: "flex", alignItems: "center", gap: sp.xs, marginTop: sp.sm }}>
+          <span style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}>Before = After −</span>
+          <input
+            type="number"
+            min={1}
+            max={365}
+            value={shown}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              const n = parseInt(e.target.value, 10);
+              if (Number.isFinite(n) && n >= 1) onOffsetDays(n);
+            }}
+            onBlur={() => setDraft(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+            }}
+            style={{
+              width: "52px",
+              fontFamily: f.mono,
+              fontSize: sz.xs,
+              color: c.text,
+              background: c.surface2,
+              border: `1px solid ${c.border}`,
+              borderRadius: r.md,
+              padding: "4px 5px",
+              outline: "none",
+            }}
+          />
+          <span style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}>days</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -594,12 +699,62 @@ function MultiSelect({
   );
 }
 
+/* ── ClusterRollupPanel ──────────────────────────────────── */
+
+/** Short label for a roll-up, used on the per-KPI chips too. */
+export const ROLLUP_LABEL: Record<ClusterRollup, string> = {
+  weighted: "Weighted",
+  median: "Median",
+  p10: "P10",
+  p90: "P90",
+};
+
+
+/**
+ * How a cluster row summarises its cells (§41). Cluster scope only — that is the
+ * one level with a population of members underneath it.
+ */
+function ClusterRollupPanel({
+  value,
+  onChange,
+}: {
+  value: ClusterRollup;
+  onChange: (v: ClusterRollup) => void;
+}) {
+  return (
+    <div style={{ marginBottom: sp.md }}>
+      <div style={{ fontSize: sz.xs, color: c.textMuted, marginBottom: sp.xs, fontWeight: 600 }}>
+        Cluster value
+      </div>
+      <Segmented<ClusterRollup>
+        options={(["weighted", "median", "p10", "p90"] as ClusterRollup[]).map((id) => ({
+          id,
+          label: ROLLUP_LABEL[id],
+        }))}
+        value={value}
+        onChange={onChange}
+      />
+      <div style={{ fontSize: sz.xs, color: c.textMuted, marginTop: sp.xs, lineHeight: 1.45 }}>
+        {value === "weighted"
+          ? "One pooled total across every cell-hour — a high-volume cell dominates the cluster figure."
+          : `KPI computed per cell first, then the ${ROLLUP_LABEL[value].toLowerCase()} across cells. Volume KPIs stay weighted (marked Σ in the KPI list).${
+              value === "p10" || value === "p90"
+                ? " Which tail is the bad one flips with each KPI's direction — the chips say which."
+                : ""
+            }`}
+      </div>
+    </div>
+  );
+}
+
 /* ── KPIPanel ────────────────────────────────────────────── */
 function KPIPanel({
   formulas,
   selected,
   onChange,
   onAggChange,
+  onWeightedChange,
+  rollup,
   counterColumns,
   parsed,
 }: {
@@ -607,6 +762,9 @@ function KPIPanel({
   selected: string[];
   onChange: (v: string[]) => void;
   onAggChange: (kpiId: string, agg: AggOp) => void;
+  onWeightedChange: (kpiId: string, weighted: boolean) => void;
+  /** Active cluster roll-up, or "weighted" when it does not apply to this scope. */
+  rollup: ClusterRollup;
   counterColumns: string[];
   parsed: boolean;
 }) {
@@ -682,6 +840,8 @@ function KPIPanel({
           const miss = missingMap[kpi.kpi_id];
           const isSel = selected.includes(kpi.kpi_id);
           const flagged = !!miss?.length;
+          // Which decile P10/P90 lands on for THIS KPI — see `tailOf`.
+          const tail = percentileTail(rollup, kpi);
           return (
             <label
               key={kpi.kpi_id}
@@ -721,6 +881,53 @@ function KPIPanel({
                   <div style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}>{kpi.unit || "—"}</div>
                 )}
               </div>
+              {/* Roll-up per KPI. Only meaningful when a distribution is active:
+                  under "Weighted" every KPI is weighted anyway, so a chip on each
+                  row would be four dozen controls that all say the same thing. */}
+              {rollup !== "weighted" && (
+                <button
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onWeightedChange(kpi.kpi_id, !kpi.weighted);
+                  }}
+                  title={
+                    kpi.weighted
+                      ? "Pinned to the weighted cluster total (volume KPI) — click to use the distribution instead"
+                      : `Cluster value = ${ROLLUP_LABEL[rollup]} across cells${
+                          tail
+                            ? ` — the ${tail} decile for this KPI (${
+                                kpi.direction === "UP" ? "higher" : "lower"
+                              } is better)`
+                            : rollup === "p10" || rollup === "p90"
+                              ? " — no direction is defined for auto-generated KPIs, so which tail is the bad one is unknown"
+                              : ""
+                        } — click to pin it to the weighted total`
+                  }
+                  style={{
+                    flexShrink: 0,
+                    fontFamily: f.mono,
+                    fontSize: sz.xs,
+                    color: kpi.weighted ? c.text : c.accent,
+                    background: kpi.weighted ? c.surface2 : c.accentLt,
+                    border: `1px solid ${kpi.weighted ? c.border : c.accent}`,
+                    borderRadius: r.sm,
+                    padding: "1px 5px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {kpi.weighted ? (
+                    "Σ"
+                  ) : (
+                    <>
+                      {ROLLUP_LABEL[rollup]}
+                      {/* Muted so the percentile stays the dominant token and the
+                          reading rides along, rather than competing with it. */}
+                      {tail && <span style={{ opacity: 0.7 }}>{` · ${tail}`}</span>}
+                    </>
+                  )}
+                </button>
+              )}
               {kpi.auto && (
                 <select
                   value={kpi.agg ?? "AVG"}
@@ -820,6 +1027,12 @@ export function Sidebar() {
     (s.files.cellList ? 1 : 0) +
     (s.files.formula ? 1 : 0);
   const hasOverlap = !!s.beforeRange.end && !!s.afterRange.start && s.beforeRange.end >= s.afterRange.start;
+  const autoRange = s.rangeMode === "auto";
+  // A long offset on a short dataset derives a Before window with no rows in it.
+  // Say so rather than silently returning an empty comparison.
+  const beforeStartTs = dtLocalToTs(s.beforeRange.start);
+  const beforeOutsideData =
+    autoRange && s.dataMinTs != null && beforeStartTs != null && beforeStartTs < s.dataMinTs;
 
   // Two-phase button: Generate (parse) until data is in the worker, then
   // Calculate (aggregate) which can be re-run without re-parsing. In-progress
@@ -1037,6 +1250,12 @@ export function Sidebar() {
         <SectionHead title="Time Ranges" open={openSections.ranges} onToggle={() => toggleSection("ranges")} />
         {openSections.ranges && (
           <>
+            <RangeModePanel
+              mode={s.rangeMode}
+              offsetDays={s.autoOffsetDays}
+              onMode={s.setRangeMode}
+              onOffsetDays={s.setAutoOffsetDays}
+            />
             <DateHourRange
               label="Before"
               color={c.chartA}
@@ -1046,7 +1265,29 @@ export function Sidebar() {
               onStartChange={(v) => s.setBeforeRange("start", v)}
               onEndChange={(v) => s.setBeforeRange("end", v)}
               daily={s.granularity === "daily"}
+              disabled={autoRange}
+              badge={autoRange ? `auto −${s.autoOffsetDays}d` : undefined}
             />
+            {beforeOutsideData && (
+              <div
+                style={{
+                  margin: `0 ${sp.lg}`,
+                  marginBottom: sp.sm,
+                  padding: `${sp.xs} ${sp.sm}`,
+                  background: c.negBg,
+                  border: `1px solid ${c.negBdr}`,
+                  borderRadius: r.md,
+                  color: c.neg,
+                  fontSize: sz.xs,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: sp.xs,
+                }}
+              >
+                <span>⚠</span>
+                <span>Derived Before starts before the parsed data — shorten the offset or switch to Manual</span>
+              </div>
+            )}
             {hasOverlap && (
               <div
                 style={{
@@ -1089,7 +1330,10 @@ export function Sidebar() {
               ))}
             </div>
             {s.scopeFilter === "cluster" && (
-              <MultiSelect label="Clusters" options={s.availClusters} selected={s.selClusters} onChange={s.setSelClusters} counts={s.clusterCellCounts} emptyMsg="Generate or upload data first" />
+              <>
+                <ClusterRollupPanel value={s.clusterRollup} onChange={s.setClusterRollup} />
+                <MultiSelect label="Clusters" options={s.availClusters} selected={s.selClusters} onChange={s.setSelClusters} counts={s.clusterCellCounts} emptyMsg="Generate or upload data first" />
+              </>
             )}
             {s.scopeFilter === "enodeb" && (
               <MultiSelect label="eNodeB" options={s.availENBs} selected={s.selENBs} onChange={s.setSelENBs} emptyMsg="Generate or upload data first" />
@@ -1119,6 +1363,8 @@ export function Sidebar() {
             selected={s.selKPIs}
             onChange={s.setSelKPIs}
             onAggChange={s.setKpiAgg}
+            onWeightedChange={s.setKpiWeighted}
+            rollup={s.scopeFilter === "cluster" ? s.clusterRollup : "weighted"}
             counterColumns={s.counterColumns}
             parsed={s.parsed}
           />
