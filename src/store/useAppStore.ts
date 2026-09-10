@@ -8,6 +8,7 @@ import type {
   ScopeFilter,
   TableRow,
   TimelineDataMap,
+  EntityTrendDataMap,
   DayCompareDataMap,
   Granularity,
   DailyMode,
@@ -61,7 +62,12 @@ type AppState = "empty" | "parsing" | "ready" | "calculating" | "results" | "err
  * made in one is the one you want when you switch to the other.
  */
 type ViewMode = "table" | "chart" | "split" | "trend";
-type ChartMode = "timeline" | "dayCompare";
+/**
+ * `entity` is the per-object trend (§44): one KPI, one line per cell / eNodeB /
+ * cluster the scope names, instead of the single aggregate line `timeline`
+ * draws. It shares the panel set and `timelineRange` with the other modes.
+ */
+type ChartMode = "timeline" | "dayCompare" | "entity";
 
 let _panelCtr = 0;
 const newPanelId = () => `panel-${++_panelCtr}`;
@@ -143,6 +149,8 @@ interface Store {
   overlaySeries: OverlaySeriesMap;
   displayOverlay: OverlaySeriesMap;
   timelineDataMap: TimelineDataMap;
+  /** Per-object series for chartMode 'entity' (§44), keyed by KPI id. */
+  entityTrendMap: EntityTrendDataMap;
   dayCompareDataMap: DayCompareDataMap;
   clusterMap: Record<string, string>;
   beforeHours: number;
@@ -298,6 +306,7 @@ export const useAppStore = create<Store>((set, get) => ({
   overlaySeries: {},
   displayOverlay: {},
   timelineDataMap: {},
+  entityTrendMap: {},
   dayCompareDataMap: {},
   clusterMap: {},
   beforeHours: 0,
@@ -422,6 +431,7 @@ export const useAppStore = create<Store>((set, get) => ({
       overlaySeries: {},
       displayOverlay: {},
       timelineDataMap: {},
+      entityTrendMap: {},
       dayCompareDataMap: {},
       clusterMap: {},
       chartPanels: [],
@@ -487,7 +497,8 @@ export const useAppStore = create<Store>((set, get) => ({
     }),
   setTimelineRange: (field, v) => {
     set((s) => ({ timelineRange: { ...s.timelineRange, [field]: v } }));
-    if (get().chartMode === "timeline") void refreshTimeline(get, set);
+    const m = get().chartMode;
+    if (m === "timeline" || m === "entity") void refreshChart(get, set);
   },
   setSelDays: (days) => {
     set({ selDays: [...days].sort((a, b) => a - b) });
@@ -731,6 +742,7 @@ export const useAppStore = create<Store>((set, get) => ({
         beforeHours: result.beforeHours,
         afterHours: result.afterHours,
         timelineDataMap: {},
+        entityTrendMap: {},
         dayCompareDataMap: {},
         selDays: defaultDays,
         chartPanels: [{ id: newPanelId(), kpiId: firstKpi?.kpi_id ?? kpis[0]?.kpi_id ?? "" }],
@@ -759,14 +771,12 @@ export const useAppStore = create<Store>((set, get) => ({
   setActiveCluster: async (c) => {
     set({ activeCluster: c });
     await refreshOverlay(get, set);
-    if (get().chartMode === "timeline") await refreshTimeline(get, set);
-    else if (get().chartMode === "dayCompare") await refreshDayCompare(get, set);
+    await refreshChart(get, set);
   },
 
   setChartMode: async (m) => {
     set({ chartMode: m });
-    if (m === "dayCompare") await refreshDayCompare(get, set);
-    else await refreshTimeline(get, set);
+    await refreshChart(get, set);
   },
 
   addPanel: async () => {
@@ -775,16 +785,14 @@ export const useAppStore = create<Store>((set, get) => ({
     const next = s.formulas.find((f) => s.selKPIs.includes(f.kpi_id) && !used.includes(f.kpi_id)) ??
       s.formulas.find((f) => s.selKPIs.includes(f.kpi_id)) ?? s.formulas[0];
     set({ chartPanels: [...s.chartPanels, { id: newPanelId(), kpiId: next?.kpi_id ?? "" }] });
-    if (get().chartMode === "timeline") await refreshTimeline(get, set);
-    else if (get().chartMode === "dayCompare") await refreshDayCompare(get, set);
+    await refreshChart(get, set);
   },
 
   removePanel: (id) => set((s) => ({ chartPanels: s.chartPanels.filter((p) => p.id !== id) })),
 
   updatePanel: async (id, kpiId) => {
     set((s) => ({ chartPanels: s.chartPanels.map((p) => (p.id === id ? { ...p, kpiId } : p)) }));
-    if (get().chartMode === "timeline") await refreshTimeline(get, set);
-    else if (get().chartMode === "dayCompare") await refreshDayCompare(get, set);
+    await refreshChart(get, set);
   },
 
   updatePanelKpi2: async (id, kpiId2) => {
@@ -862,6 +870,54 @@ async function refreshTimeline(get: GetFn, set: SetFn) {
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * Per-object trend (§44): one KPI split into one line per cell / eNodeB /
+ * cluster. Sends the same window and filters as `refreshTimeline` — only the
+ * grouping differs, and the main process derives that from the scope. Panels
+ * carry one KPI here (no right-axis slot), so only `kpiId` is collected.
+ */
+async function refreshEntityTrend(get: GetFn, set: SetFn) {
+  const s = get();
+  const range = dtWindow(s.timelineRange.start, s.timelineRange.end);
+  if (!range) return;
+  const panelKpiIds = Array.from(new Set(s.chartPanels.map((p) => p.kpiId)));
+  const kpis = s.formulas.filter((f) => panelKpiIds.includes(f.kpi_id));
+  if (!kpis.length) {
+    set({ entityTrendMap: {} });
+    return;
+  }
+  const busyHourKpi =
+    s.granularity === "daily" && s.dailyMode === "busyHour" ? busyRefOf(s) : null;
+  try {
+    const res = await getIpcClient().chartEntityTrend({
+      kpis,
+      scopeFilter: s.scopeFilter,
+      scopeSel: scopeSelOf(s),
+      cluster: s.activeCluster,
+      range: { startTs: range.startTs, endTs: range.endTs },
+      granularity: s.granularity,
+      dailyMode: s.dailyMode,
+      busyHourKpi,
+      clusterRollup: s.clusterRollup,
+    });
+    set({ entityTrendMap: res.entityTrendData });
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Re-fetch whatever the active chart mode draws. Single dispatch point so a new
+ * mode cannot be forgotten at one of the several places that invalidate charts
+ * (range change, cluster chip, panel add/edit).
+ */
+async function refreshChart(get: GetFn, set: SetFn) {
+  const mode = get().chartMode;
+  if (mode === "dayCompare") await refreshDayCompare(get, set);
+  else if (mode === "entity") await refreshEntityTrend(get, set);
+  else await refreshTimeline(get, set);
 }
 
 async function refreshDayCompare(get: GetFn, set: SetFn) {

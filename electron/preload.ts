@@ -39,6 +39,17 @@ interface ChartTimelineReq {
   dailyMode?: string
   busyHourKpi?: unknown
 }
+interface ChartEntityTrendReq {
+  requestId: string
+  kpis: unknown[]
+  scopeFilter: string
+  scopeSel: string[]
+  cluster: string
+  range: { startTs: number; endTs: number }
+  granularity?: string
+  dailyMode?: string
+  busyHourKpi?: unknown
+}
 interface ChartDayCompareReq {
   requestId: string
   kpis: unknown[]
@@ -75,6 +86,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   query: (req: QueryReq) => ipcRenderer.invoke('kpi:query', req),
   chartOverlay: (req: ChartOverlayReq) => ipcRenderer.invoke('kpi:chartOverlay', req),
   chartTimeline: (req: ChartTimelineReq) => ipcRenderer.invoke('kpi:chartTimeline', req),
+  chartEntityTrend: (req: ChartEntityTrendReq) => ipcRenderer.invoke('kpi:chartEntityTrend', req),
   chartDayCompare: (req: ChartDayCompareReq) => ipcRenderer.invoke('kpi:chartDayCompare', req),
   exportRaw: (req: ExportRawReq) => ipcRenderer.invoke('kpi:exportRaw', req),
   onParseProgress: (cb: (event: Electron.IpcRendererEvent, data: { progress: number; fileName: string }) => void) =>

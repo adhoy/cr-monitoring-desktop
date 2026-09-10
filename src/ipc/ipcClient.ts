@@ -6,6 +6,7 @@ import type {
   ScopeFilter,
   TableRow,
   TimelineDataMap,
+  EntityTrendDataMap,
   DayCompareDataMap,
   ParsedFileMeta,
   TimeWindow,
@@ -158,6 +159,27 @@ class IpcClient {
   }): Promise<{ timelineData: TimelineDataMap }> {
     const res = await window.electronAPI.chartTimeline({ requestId: crypto.randomUUID(), ...params })
     return res as { timelineData: TimelineDataMap }
+  }
+
+  /**
+   * Per-object trend (§44): the same range and filters as `chartTimeline`, but
+   * returned as one series per cell / eNodeB / cluster instead of a single
+   * aggregate line. The main process decides which of those an object is, from
+   * the scope — and caps how many it returns.
+   */
+  async chartEntityTrend(params: {
+    kpis: KpiFormula[]
+    scopeFilter: ScopeFilter
+    scopeSel: string[]
+    cluster: string
+    range: TimeWindow
+    granularity?: Granularity
+    dailyMode?: DailyMode
+    busyHourKpi?: KpiFormula | null
+    clusterRollup?: ClusterRollup
+  }): Promise<{ entityTrendData: EntityTrendDataMap }> {
+    const res = await window.electronAPI.chartEntityTrend({ requestId: crypto.randomUUID(), ...params })
+    return res as { entityTrendData: EntityTrendDataMap }
   }
 
   async chartDayCompare(params: {

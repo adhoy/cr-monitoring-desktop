@@ -14,16 +14,30 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { T, CHART_PALETTE, resolveVar } from "@/design/tokens";
+import { T, CHART_PALETTE, SERIES_PALETTE, resolveVar } from "@/design/tokens";
 import { useAppStore } from "@/store/useAppStore";
 import { getIpcClient } from "@/ipc/ipcClient";
 import { enumerateDays, dayLabel, dtWindow } from "@/utils/timeRange";
 import { csvEsc } from "@/utils/csvExport";
-import type { TimelineData, DayCompareData, TimeWindow } from "@/types";
+import type { TimelineData, DayCompareData, EntityTrendData, TimeWindow } from "@/types";
 
 const { c, f, sz, sp, r } = T;
 
-type ChartMode = "timeline" | "dayCompare";
+type ChartMode = "timeline" | "dayCompare" | "entity";
+
+/** What one line stands for in `entity` mode, for the panel's own wording. */
+const LEVEL_NOUN: Record<EntityTrendData["level"], [string, string]> = {
+  cell: ["cell", "cells"],
+  enodeb: ["eNodeB", "eNodeBs"],
+  cluster: ["cluster", "clusters"],
+};
+
+/**
+ * Rows a per-object tooltip prints before collapsing the rest into "+N more".
+ * Twenty lines crossing one instant is a wall of numbers, and the ones a reader
+ * is hunting for — the outliers — are at the ends of the sorted list anyway.
+ */
+const TOOLTIP_ROWS = 12;
 
 /** Mark type for the Timeline panel. Session-local, per panel (like `sizes`). */
 type ChartType = "line" | "bar" | "area";
@@ -95,6 +109,20 @@ function timelineCsv(data: TimelineData, data2?: TimelineData): string {
   return [header, ...rows].join("\n") + "\n";
 }
 
+/**
+ * Per-object data → CSV: one row per instant, one column per object. Same shape
+ * the chart draws, so a reader can rebuild the panel in a spreadsheet.
+ */
+function entityTrendCsv(data: EntityTrendData, daily: boolean): string {
+  const fmtStamp = daily ? (t: number) => fmtDay(t) : fmtTsFull;
+  const header = ["Datetime", ...data.datasets.map((d) => d.label)].map(csvEsc).join(",");
+  const rows = data.labels.map((t, i) => {
+    const cells = [fmtStamp(t), ...data.datasets.map((d) => (d.data[i] == null ? "" : d.data[i]))];
+    return cells.map(csvEsc).join(",");
+  });
+  return [header, ...rows].join("\n") + "\n";
+}
+
 /** Day-Compare data → CSV: one row per hour-of-day, one column per selected day. */
 function dayCompareCsv(data: DayCompareData): string {
   const header = ["Hour", ...data.datasets.map((d) => d.label)].map(csvEsc).join(",");
@@ -136,10 +164,21 @@ function useColors(theme: string): ResolvedColors {
 function ChartModeToggle({ mode, onChange }: { mode: ChartMode; onChange: (m: ChartMode) => void }) {
   return (
     <div style={{ display: "flex", border: `1px solid ${c.border}`, borderRadius: r.lg, overflow: "hidden", background: c.surface2 }}>
-      {([["timeline", "Timeline"], ["dayCompare", "Day Compare"]] as const).map(([id, lbl]) => (
+      {(
+        [
+          ["timeline", "Timeline", "One aggregate line across the whole scope"],
+          ["dayCompare", "Day Compare", "One line per selected day, on a 0–23 hour axis"],
+          [
+            "entity",
+            "Per Object",
+            "One KPI split into one line per object: the cells under the selected eNodeBs, the selected cells, or the selected clusters",
+          ],
+        ] as const
+      ).map(([id, lbl, tip]) => (
         <button
           key={id}
           onClick={() => onChange(id)}
+          title={tip}
           style={{
             padding: "4px 12px",
             border: "none",
@@ -736,6 +775,165 @@ function TimelineChart({
   );
 }
 
+/* ── EntityTrendChart (one KPI, one line per object) ─────────
+ * The Timeline collapses the whole scope into a single aggregate line, which is
+ * the right read for "how is the network doing" and the wrong one for "which of
+ * these is dragging": a cell that halved disappears into the average of its
+ * neighbours. Here every object keeps its own line.
+ *
+ * Colour is the only channel identifying a series, so it is the one thing that
+ * must not collide — hence SERIES_PALETTE (20 entries, matching the engine's
+ * series cap) rather than the 10-colour CHART_PALETTE. There is no Before/After
+ * framing in this mode at all, in either tab: period colouring would need the
+ * same channel the objects are using. */
+interface EntityTooltipProps {
+  active?: boolean;
+  label?: string | number;
+  payload?: { name?: string; value?: number | string | null; color?: string }[];
+  unit: string;
+  daily: boolean;
+  rc: ResolvedColors;
+}
+
+/** Sorted, capped tooltip — see TOOLTIP_ROWS for why it is not the default one. */
+function EntityTooltip({ active, label, payload, unit, daily, rc }: EntityTooltipProps) {
+  if (!active || !payload?.length) return null;
+  const rows = payload
+    .filter((p) => p.value != null && Number.isFinite(Number(p.value)))
+    .sort((a, b) => Number(b.value) - Number(a.value));
+  if (!rows.length) return null;
+  const shown = rows.slice(0, TOOLTIP_ROWS);
+  return (
+    <div
+      style={{
+        background: rc.surface,
+        border: `1px solid ${rc.border}`,
+        borderRadius: 8,
+        padding: "6px 8px",
+        fontSize: 11,
+        fontFamily: f.mono,
+      }}
+    >
+      <div style={{ color: rc.text, marginBottom: "4px" }}>
+        {(daily ? fmtDay : fmtTs)(Number(label))}
+      </div>
+      {shown.map((p, i) => (
+        <div key={i} style={{ display: "flex", alignItems: "center", gap: "6px", lineHeight: 1.5 }}>
+          <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: p.color, flexShrink: 0 }} />
+          <span style={{ color: rc.textSub }}>{p.name}</span>
+          <span style={{ color: rc.text, marginLeft: "auto" }}>
+            {Number(p.value).toFixed(2)}
+            {unitSuffix(unit)}
+          </span>
+        </div>
+      ))}
+      {rows.length > shown.length && (
+        <div style={{ color: rc.textMuted, marginTop: "3px" }}>+{rows.length - shown.length} more</div>
+      )}
+    </div>
+  );
+}
+
+function EntityTrendChart({
+  data,
+  rc,
+  yFit,
+  daily,
+}: {
+  data: EntityTrendData;
+  rc: ResolvedColors;
+  yFit: boolean;
+  daily?: boolean;
+}) {
+  // Series are addressed by index (`s0`, `s1`, …) rather than by their label:
+  // Recharts reads a dataKey as a property path, so a cluster name containing a
+  // dot would silently resolve to nothing.
+  const chartData = useMemo(
+    () =>
+      data.labels.map((t, i) => {
+        const row: Record<string, number | null> = { t };
+        data.datasets.forEach((ds, di) => {
+          row[`s${di}`] = ds.data[i] ?? null;
+        });
+        return row;
+      }),
+    [data]
+  );
+  const yDomain = yDomainOf(yFit, data.unit, ...data.datasets.map((ds) => ds.data));
+  const colorOf = (i: number) => SERIES_PALETTE[i % SERIES_PALETTE.length];
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      <div style={{ flex: 1, minHeight: 0 }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={chartData} margin={{ top: 16, right: 12, left: 0, bottom: 8 }}>
+            <CartesianGrid stroke={rc.grid} vertical={false} />
+            <XAxis
+              dataKey="t"
+              type="number"
+              scale="linear"
+              domain={["dataMin", "dataMax"]}
+              tickFormatter={daily ? fmtDay : fmtTs}
+              tick={{ fontSize: 10, fontFamily: f.mono, fill: rc.textMuted }}
+              stroke={rc.border}
+              minTickGap={28}
+            />
+            <YAxis
+              domain={yDomain}
+              allowDataOverflow
+              tick={{ fontSize: 10, fontFamily: f.mono, fill: rc.textMuted }}
+              stroke={rc.border}
+              tickFormatter={(v: number) => (data.unit === "%" ? `${v.toFixed(1)}%` : v.toFixed(1))}
+              width={52}
+            />
+            <Tooltip content={<EntityTooltip unit={data.unit} daily={!!daily} rc={rc} />} />
+            {data.datasets.map((ds, i) => (
+              <Line
+                key={ds.label}
+                type="monotone"
+                dataKey={`s${i}`}
+                name={ds.label}
+                stroke={colorOf(i)}
+                strokeWidth={1.75}
+                dot={false}
+                activeDot={{ r: 3 }}
+                connectNulls={false}
+                isAnimationActive={false}
+              />
+            ))}
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+
+      {/* Legend lives outside the plot: with up to 20 objects Recharts' own
+          legend would eat most of the panel height, and it cannot scroll. */}
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "4px 10px",
+          maxHeight: "58px",
+          overflowY: "auto",
+          paddingTop: sp.xs,
+          borderTop: `1px solid ${c.border}`,
+          flexShrink: 0,
+        }}
+      >
+        {data.datasets.map((ds, i) => (
+          <span
+            key={ds.label}
+            title={ds.label}
+            style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: sz.xs, fontFamily: f.mono, color: c.textSub }}
+          >
+            <span style={{ width: "8px", height: "8px", borderRadius: "2px", background: colorOf(i), flexShrink: 0 }} />
+            {ds.label}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /* ── DayCompareChart ─────────────────────────────────────── */
 function DayCompareChart({ data, rc, yFit }: { data: DayCompareData; rc: ResolvedColors; yFit: boolean }) {
   const chartData = data.hours.map((h, i) => {
@@ -828,7 +1026,7 @@ function ChartPanel({
   /** Trend view: no Before/After pills in the header, no bands in the plot. */
   plain?: boolean;
 }) {
-  const { formulas, selKPIs, chartMode, displayOverlay, timelineDataMap, dayCompareDataMap, beforeRange, afterRange, granularity, updatePanel, updatePanelKpi2, removePanel } =
+  const { formulas, selKPIs, chartMode, displayOverlay, timelineDataMap, entityTrendMap, dayCompareDataMap, beforeRange, afterRange, granularity, updatePanel, updatePanelKpi2, removePanel } =
     useAppStore();
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -887,6 +1085,7 @@ function ChartPanel({
   );
   const seriesData = displayOverlay[kpiId];
   const timelineData = timelineDataMap[kpiId];
+  const entityData = entityTrendMap[kpiId];
   const dayCompareData = dayCompareDataMap[kpiId];
   // Dual axis is a Timeline-only affordance (Day Compare already spends its
   // colour channel on one series per selected day).
@@ -901,7 +1100,7 @@ function ChartPanel({
   const bAgg = seriesData?.beforeAgg ?? null;
   const aAgg = seriesData?.afterAgg ?? null;
   const diff = bAgg != null && aAgg != null ? aAgg - bAgg : null;
-  const unit = seriesData?.unit ?? timelineData?.unit ?? dayCompareData?.unit ?? "";
+  const unit = seriesData?.unit ?? timelineData?.unit ?? entityData?.unit ?? dayCompareData?.unit ?? "";
   const fmtV = (v: number | null) => (v == null ? "—" : `${v.toFixed(2)}${unitSuffix(unit)}`);
   const fmtD = (v: number | null) => {
     if (v == null) return "—";
@@ -921,26 +1120,32 @@ function ChartPanel({
   };
 
   const noData =
-    chartMode === "dayCompare" ? !dayCompareData?.datasets.length : !timelineData?.labels.length;
+    chartMode === "dayCompare"
+      ? !dayCompareData?.datasets.length
+      : chartMode === "entity"
+        ? !entityData?.datasets.length
+        : !timelineData?.labels.length;
 
-  // Export the data currently shown in this panel (timeline or day-compare) to a
-  // user-chosen CSV path. The chart datasets are already in the renderer.
+  // Export the data currently shown in this panel to a user-chosen CSV path.
+  // The chart datasets are already in the renderer.
   const exportCsv = async () => {
     if (noData) return;
-    const isDay = chartMode === "dayCompare";
-    const csv = isDay
-      ? dayCompareData
-        ? dayCompareCsv(dayCompareData)
-        : null
-      : timelineData
-        ? timelineCsv(timelineData, dual ? timelineData2 : undefined)
-        : null;
+    const daily = granularity === "daily";
+    const { csv, stem, suffix } =
+      chartMode === "dayCompare"
+        ? { csv: dayCompareData ? dayCompareCsv(dayCompareData) : null, stem: dayCompareData?.name, suffix: "daycompare" }
+        : chartMode === "entity"
+          ? { csv: entityData ? entityTrendCsv(entityData, daily) : null, stem: entityData?.name, suffix: "per_object" }
+          : {
+              csv: timelineData ? timelineCsv(timelineData, dual ? timelineData2 : undefined) : null,
+              stem: timelineData?.name,
+              suffix: "timeline",
+            };
     if (!csv) return;
-    const baseName = (isDay ? dayCompareData?.name : timelineData?.name) ?? "chart";
     const ipc = getIpcClient();
     const { canceled, filePath } = await ipc.openSaveDialog(
       "chartExport",
-      `${safeName(baseName)}_${isDay ? "daycompare" : "timeline"}.csv`,
+      `${safeName(stem ?? "chart")}_${suffix}.csv`,
     );
     if (canceled || !filePath) return;
     await ipc.writeTextFile(filePath, csv);
@@ -1080,6 +1285,23 @@ function ChartPanel({
             {dayCompareData.datasets.length} days · hourly
           </span>
         ) : null}
+        {/* Say how many objects are drawn AND how many matched: a chart capped
+            at 20 out of 4626 is a different claim from one showing all of them. */}
+        {chartMode === "entity" && entityData?.datasets.length ? (
+          <span
+            style={{ fontSize: sz.xs, color: c.textMuted, fontFamily: f.mono }}
+            title={
+              entityData.total > entityData.datasets.length
+                ? "Too many objects to draw legibly — narrow the Scope selection to see the rest."
+                : undefined
+            }
+          >
+            {entityData.datasets.length}{" "}
+            {LEVEL_NOUN[entityData.level][entityData.datasets.length === 1 ? 0 : 1]}
+            {entityData.total > entityData.datasets.length ? ` of ${entityData.total}` : ""}
+            {entityData.labels.length ? ` · ${entityData.labels.length} points` : ""}
+          </span>
+        ) : null}
 
         <div style={{ flex: 1 }} />
         <button
@@ -1147,11 +1369,15 @@ function ChartPanel({
             <span>
               {chartMode === "dayCompare"
                 ? "Select days to compare."
-                : "Select a date range to view data."}
+                : chartMode === "entity"
+                  ? "No objects in range — pick cells, eNodeBs or clusters in Scope, then Calculate."
+                  : "Select a date range to view data."}
             </span>
           </div>
         ) : chartMode === "dayCompare" && dayCompareData ? (
           <DayCompareChart data={dayCompareData} rc={rc} yFit={yFit} />
+        ) : chartMode === "entity" && entityData ? (
+          <EntityTrendChart data={entityData} rc={rc} yFit={yFit} daily={granularity === "daily"} />
         ) : timelineData ? (
           <TimelineChart
             data={timelineData}
@@ -1249,7 +1475,8 @@ export function KPIChart({ plain = false }: { plain?: boolean }) {
         <ChartModeToggle mode={chartMode} onChange={setChartMode} />
         <YAxisToggle fit={yFit} onChange={setYFit} />
         <ColumnsToggle cols={cols} onChange={setCols} />
-        {chartMode === "timeline" && <TimelinePicker />}
+        {/* Per Object plots the same time range as the Timeline. */}
+        {chartMode !== "dayCompare" && <TimelinePicker />}
         {chartMode === "dayCompare" && <DaysPicker />}
         <div style={{ flex: 1 }} />
         <button

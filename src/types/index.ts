@@ -180,6 +180,26 @@ export interface TimelineData {
 export type TimelineDataMap = Record<string, TimelineData>;
 
 /**
+ * Per-object trend for ONE KPI (§44): every dataset is one cell, eNodeB or
+ * cluster drawn as its own line, instead of the single scope-wide aggregate the
+ * Timeline draws. Shares `labels` (epoch-ms, or day-start ts at daily
+ * granularity) across all series so a gap in one cannot shift another.
+ */
+export interface EntityTrendData {
+  labels: number[];
+  datasets: { label: string; data: (number | null)[] }[];
+  unit: string;
+  name: string;
+  /** What one line stands for, so the panel can name the objects it drew. */
+  level: "cell" | "enodeb" | "cluster";
+  /** Objects the filter matched before the display cap — `total > datasets.length`
+   *  means the panel is showing a subset, and says so. */
+  total: number;
+}
+
+export type EntityTrendDataMap = Record<string, EntityTrendData>;
+
+/**
  * Hour-of-day comparison for one KPI: each selected day is a series whose
  * `data[h]` is the KPI value at hour-of-day `h` (0–23) on that day.
  */
@@ -244,6 +264,7 @@ export interface ElectronAPI {
   query: (req: unknown) => Promise<unknown>;
   chartOverlay: (req: unknown) => Promise<unknown>;
   chartTimeline: (req: unknown) => Promise<unknown>;
+  chartEntityTrend: (req: unknown) => Promise<unknown>;
   chartDayCompare: (req: unknown) => Promise<unknown>;
   exportRaw: (req: unknown) => Promise<unknown>;
   onParseProgress: (cb: (ev: unknown, data: { progress: number; fileName: string }) => void) => void;

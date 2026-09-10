@@ -1,6 +1,6 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.16.0
-**Last Updated**: 2026-09-08
+**Version**: 1.17.0
+**Last Updated**: 2026-09-10
 **Parent Project**: `cr-monitoring-web` (browser version)
 
 ---
@@ -74,6 +74,7 @@ appState = "results"                         └─ PERF_TIMING event
 | `kpi:query` | renderer→main | `duckdb-handler.ts` | Agregasi Before/After + overlay (+ daily/busy-hour §28) |
 | `kpi:chartOverlay` | renderer→main | `duckdb-handler.ts` | Re-agregasi overlay per cluster |
 | `kpi:chartTimeline` | renderer→main | `duckdb-handler.ts` | Timeline agregat (hourly / daily 1 titik per hari §28) |
+| `kpi:chartEntityTrend` | renderer→main | `duckdb-handler.ts` | Trend per-objek: 1 KPI, 1 garis per cell/eNodeB/cluster (§44) |
 | `kpi:chartDayCompare` | renderer→main | `duckdb-handler.ts` | Komparasi antar-jam: 1 garis per hari terpilih (§20) |
 | `kpi:exportRaw` | renderer→main | `duckdb-handler.ts` | Stream baris enriched (per jam) + counter → CSV di disk (§27) |
 | `kpi:parseProgress` | main→renderer | (event) | Progress per file (0–100) |
@@ -396,6 +397,10 @@ Aturan:
 | `handleParse(event, req)` | IPC handler `kpi:parse` — per-file cache → staging → **merge SQL** (bukan lagi combine di JS); (v1.8.0) return `cellClusterIndex` (`entity_cell → cluster[]`, filter cluster scope cell §30) |
 | `handleQuery(event, req)` | IPC handler `kpi:query` — Before/After agg + overlay + PERF_TIMING; (v1.7.0) busy-hour filter via `granularity`/`dailyMode`/`busyHourKpi` (§28) |
 | `handleChartOverlay(event, req)` | IPC handler `kpi:chartOverlay` — re-compute overlay per cluster |
+| `buildTrendCtx(scope, cluster)` | (v1.17.0) Konteks query trend per-objek: kolom **filter** (`scopeSel`) dipisah dari kolom **series** (grouping) — scope eNodeB memfilter di `entity_enodeb` tapi menggarisi per cell (§44) |
+| `cellSeriesExpr(prefix)` | (v1.17.0) Label satu cell = `enodeb_id \|\| '_' \|\| cell_id` (kunci majemuk; Local Cell ID tak unik global), fallback ke `entity_cell` bila keduanya kosong (§44) |
+| `seriesLabels(c, ctx, where)` / `entityAgg(...)` | (v1.17.0) Daftar objek (sorted, untuk cap 20 **di SQL**) lalu nilai per objek (+ per jam) — roll-up §41 tetap berlaku di scope cluster (§44) |
+| `handleChartEntityTrend(event, req)` | (v1.17.0) IPC handler `kpi:chartEntityTrend` — hourly & daily/busy-hour, cap `TREND_MAX_SERIES` + `total` (§44) |
 | `handleChartTimeline(event, req)` | IPC handler `kpi:chartTimeline` — garis agregat per-jam; (v1.7.0) daily → 1 titik/hari (Normal/Busy Hour) (§28) |
 | `handleChartDayCompare(event, req)` | IPC handler `kpi:chartDayCompare` — reuse `aggregateHour` per hari, lipat ke sumbu 0–23 (§20) |
 | `handleExportRaw(event, req)` | IPC handler `kpi:exportRaw` — (v1.16.0) `level='cluster'` menggulung ke satu baris per cluster per jam, counter memakai operator KPI (`safeAgg`/`aggExpr`, §43); default: stream baris enriched (per jam) + `Cluster_1..N` + (v1.8.0) kolom KPI per formula (di depan counter, `GROUP BY ALL`, allowlist §29) + counter → CSV via `fs.createWriteStream` (chunk 2000 baris, emit `kpi:exportProgress`) (§27) |
@@ -454,6 +459,7 @@ cellFiles: { name: string; filePath: string }[]
 | `setKpiAgg(kpiId, agg)` | — | **Baru** (v1.6.0) — ganti operator AVG/SUM/MAX/MIN satu auto-KPI (§26) |
 | `setClusterRollup(v)` | — | **Baru** (v1.14.0) — Weighted/Median/P10/P90 untuk baris cluster; auto re-Calculate saat results (§41) |
 | `setKpiWeighted(kpiId, w)` | — | **Baru** (v1.14.0) — pin satu KPI ke total weighted (KPI volume) di bawah roll-up distribusi (§41) |
+| `setChartMode("entity")` | — | **Baru** (v1.17.0) — mode chart ketiga: 1 KPI, 1 garis per objek; refetch lewat `refreshChart` (§44) |
 | `setRawExportOpen(open)` | — | **Baru** (v1.6.0) — buka/tutup overlay Export Raw (§27) |
 | `setGranularity/setDailyMode/setBusyHourKpi` | — | **Baru** (v1.7.0) — toggle Hourly/Daily, Normal/Busy Hour, KPI acuan; auto re-Calculate saat results (§28) |
 | `loadDemo()` | Ada | **Diupdate** (tulis temp file, lalu parseFiles+calculate) |
@@ -490,6 +496,7 @@ Methods:
 - `ipc.query(params, onProgress?)` → `QueryResult` — (v1.14.0) payload dapat `clusterRollup` (§41); juga di `chartOverlay`/`chartTimeline`/`chartDayCompare`
 - `ipc.chartOverlay(params)` → `{ overlaySeries }`
 - `ipc.chartTimeline(params)` → `{ timelineData }`
+- `ipc.chartEntityTrend(params)` → `{ entityTrendData }` *(v1.17.0, §44)*
 - `ipc.chartDayCompare(params)` → `{ dayCompareData }`
 - `ipc.exportRaw(params, onProgress?)` → `ExportRawResult` *(v1.6.0, §27)*
 - `ipc.openFileDialog(kind)` → `{ canceled, filePaths }` — `kind: 'counter' | 'cellList' | 'formula'` *(v1.10.0, §33)*
@@ -600,6 +607,7 @@ Sebelum build, siapkan:
 
 | Versi | Tanggal | Perubahan |
 |-------|---------|-----------|
+| 1.17.0 | 2026-09-10 | **Chart mode “Per Object” — 1 KPI, banyak objek (§44):** toggle chart mendapat mode ketiga di samping `Timeline` & `Day Compare`. Timeline meruntuhkan seluruh scope jadi **satu garis agregat**, yang menjawab “bagaimana jaringan” dan justru menyembunyikan “yang mana yang jelek” — satu cell yang anjlok hilang ke dalam rata-rata tetangganya. Mode baru menggambar **satu garis per objek**, dan objeknya ditentukan **scope**: `enodeb` → satu garis per **cell** di bawah eNodeB terpilih dengan legend `eNodeBID_CI` (`155034_53`); `cluster` → satu garis per cluster terpilih; `cell` → cell yang dicentang. Kunci majemuk dipakai karena **Local Cell ID tidak unik antar-site** — cell 1 di dua eNodeB harus jadi dua garis, bukan satu rata-rata. Query-nya **memisahkan kolom filter dari kolom grouping** (`buildTrendCtx`): scope eNodeB menyaring `entity_enodeb` tetapi mengelompokkan per cell — memakai satu kolom untuk kedua tugas (seperti `whereClause`) akan mencocokkan label cell dengan nama eNodeB dan mengembalikan kosong. Di scope eNodeB, sumbernya sengaja `cell_counters` walau file eNodeB dimuat: tabel eNodeB tak punya cell untuk dipecah, dan counter eNodeB tetap sampai lewat pewarisan saat parse. **Cap 20 garis** (`TREND_MAX_SERIES`), diterapkan **di SQL** lewat `IN (...)` hasil query label — tanpa itu scope cell tanpa seleksi mengirim 4626 × 662 nilai ke renderer; panel menulis “20 cells of 4626”, bukan memotong diam-diam. **`SERIES_PALETTE` 20 warna** (bukan `CHART_PALETTE` yang 10) karena di sini warna adalah **satu-satunya** pembeda garis; jumlahnya sama dengan cap sehingga tak mungkin ada dua garis sewarna, dan warna itu muncul di chip legend bersama namanya. **Tanpa framing Before/After di kedua tab** — pita periode butuh kanal warna yang sudah dipakai objek (alasan yang sama dengan §36 mode dual). Roll-up cluster (§41), busy hour & granularity daily (§28), chip cluster, Y-axis, kolom/resize, dan export CSV semuanya ikut. Tooltip diurutkan menurun + dibatasi 12 baris (“+N more”): 20 baris angka pada satu instan tak terbaca, dan yang dicari pembaca ada di ujung daftar. **Keamanan:** `scopeSel` tetap lewat `sqlStr`, label objek hasil query di-`sqlStr` juga saat dipakai membatasi query kedua, `scopeFilter` lewat `safeScope`; `ALLOWED_FUNCS` **tidak** ditambah. 14 integration test baru (`electron/entityTrend.itest.ts`) — termasuk negative control yang menuntut agregat site (40%) **tidak** muncul sebagai garis mana pun; 111 unit test & 42 integration test lolos. |
 | 1.16.0 | 2026-09-08 | **Export Raw level cluster (§43):** halaman Export Raw dapat pilihan **Level** — `Per Cell`/`Per eNodeB` (perilaku lama) atau **`Per Cluster`**, yang menggulung baris entity jadi **satu baris per cluster per jam**. Counter di-agregasi memakai **operator yang dipilih user di panel KPI** (§26: AVG/SUM/MAX/MIN per counter), jadi angka yang keluar sama dengan KPI yang sedang dilihat; counter tanpa operator KPI (mode Formula file) di-**SUM**, karena total adalah satu-satunya roll-up yang tetap bisa dihitung ulang di hilir — rasio dari SUM pembilang ÷ SUM penyebut masih rasio yang benar, dari rata-rata bukan. Kolom KPI (bila Formula file dimuat) memakai **ekspresi yang sama** seperti sebelumnya, hanya kini di atas grup sungguhan ⇒ nilai cluster ter-bobot (`SUM(a)/SUM(b)`), bukan rata-rata rasio per-cell (kekeliruan §39 satu tingkat di bawah). Kolom identitas per-entity dan blok posisional `Cluster_1..N` (§37) diganti `Date · Hour · Cluster · Cell_Count` — **`Cell_Count` wajib ada**: cluster-jam yang teragregasi dari 3 cell terbaca identik dengan yang dari 20 tanpa itu (argumen yang sama dengan badge `n` §41). Pengelompokan mengikuti jalur agregasi KPI, termasuk **JOIN multi-cluster** (cell milik 2 cluster ikut di keduanya) dan bucket **`outside cluster`** (§21) yang muncul sebagai barisnya sendiri. Busy hour (§27/§28) tetap orthogonal. **Keamanan:** operator datang per-counter dari renderer ⇒ divalidasi enum `safeAgg` (fallback SUM) dan hanya dipakai lewat `aggExpr`; kunci map hanya **dicari**, tak pernah membentuk SQL; `level` lewat `safeExportLevel`. `ALLOWED_FUNCS` **tidak** ditambah. 7 integration test baru (`electron/clusterLevelExport.itest.ts`) + 8 unit test; 111 unit test & 28 integration test lolos. |
 | 1.15.0 | 2026-09-08 | **Tab Trend — chart tanpa framing Before/After (§42):** header mendapat tab keempat **Trend** di antara `Chart` dan `Split`. Isinya permukaan chart yang **sama persis** — Timeline/Day Compare, Line/Bar/Area (§35), dual axis (§36), toggle Y-axis (§19), 1/2 kolom + resize kartu (§22), filter cluster, export CSV — hanya tanpa **anotasi Before/After**: pita periode + label `BEFORE`/`AFTER` hilang, pewarnaan gradient per-periode diganti satu warna datar (`chartA`), dan pill **Before/After/Δ** (juga `Δ₁`/`Δ₂` mode dual) tidak dirender. Untuk dipakai saat chart-nya dibaca sebagai deret waktu apa adanya — screenshot ke laporan, atau KPI yang tak sedang dikomparasi — di mana framing B/A justru mengklaim sesuatu yang tidak dimaksud. **Berbagi `chartPanels`/`chartMode`/`timelineRange` dengan tab Chart secara sengaja**: keduanya beda hanya pada apa yang dianotasi, jadi susunan panel yang dibangun di satu tab adalah yang diinginkan saat pindah ke satu lagi — dan tak ada query IPC tambahan (`timelineDataMap` yang sama dipakai ulang). Implementasi = satu prop `plain` yang mengalir `KPIChart → ChartPanel → TimelineChart`; **tab Chart tidak berubah sama sekali**. Day Compare identik di kedua tab (mode itu memang tak pernah punya pita maupun pill). Backend/IPC/store data tak tersentuh — hanya `ViewMode` yang bertambah satu nilai. |
 | 1.14.0 | 2026-09-01 | **Nilai cluster: Median / P10 / P90 antar-cell (§41):** section Scope dapat toggle **Cluster value** — `Weighted` (perilaku lama, satu `SUM(a)/SUM(b)` dikumpulkan atas seluruh cell-jam) atau **Median / P10 / P90**, yang menghitung KPI **per cell dulu** lalu mengambil statistik distribusinya antar-cell. Alasannya terukur pada engine asli: pada cluster berisi satu cell bervolume besar, angka weighted adalah nilai cell itu memakai nama cluster (`2.70`) sementara median menggambarkan cell tipikal (`50.0`). Populasi = **antar-cell per window** (satu nilai per cell untuk seluruh window), bukan antar cell-jam. **KPI volume tetap weighted** — "payload cell median" tak menjawab apa pun; `isVolumeKpi` menebaknya dari nama/unit (traffic, payload, volume, erlang, byte, GB…) dan tiap KPI punya chip di sidebar untuk mengoreksi tebakan itu (Σ = weighted). Berlaku **hanya di scope cluster** — di scope cell barisnya memang sudah anggota itu sendiri. **StatPill dan garis Timeline ikut** roll-up yang sama, kalau tidak §39 lahir kembali dalam bentuk baru; **busy hour tetap weighted** karena "jam puncak jaringan" adalah pertanyaan tentang total. Tabel menampilkan `n` (jumlah cell di populasi, Before → After bila beda) — median atas 4 cell dan atas 400 terbaca identik tanpa itu. **Keamanan tidak melar:** `median`/`quantile_cont` dibangkitkan dari enum tervalidasi (`safeRollup`) atas alias internal `kN`, sementara formula user tetap lewat `autoQuoteFormula` + `isSafeQuotedFormula` — `ALLOWED_FUNCS` **tidak** ditambah. 10 integration test baru (`electron/clusterRollup.itest.ts`) + 19 unit test; 103 unit test & 21 integration test lolos. Chip P10/P90 **sadar-arah** — P10 selalu ekor bawah, tapi sisi yang buruk berbalik mengikuti `direction`, jadi bacaannya dieja per KPI (`P10 · worst` untuk CSSR, `P90 · worst` untuk Drop Rate); diam untuk median dan untuk auto-KPI yang arahnya cuma default. |
@@ -1887,6 +1895,124 @@ kolom formula (§29) dan diperlakukan sama dengan enum roll-up §41:
 > harness sementara: rekap operator `AVG ×4 · SUM ×2` cocok dengan panel KPI, dan mengganti
 > Data Source ke eNodeB mengubah label jadi `Per eNodeB` + `eNodeB_Count`. Jalankan
 > `npm run test:integration` (§34).
+
+---
+
+## 44. Chart Mode “Per Object” — 1 KPI, Banyak Objek (v1.17.0)
+
+**File:** `electron/duckdb-handler.ts` (`buildTrendCtx`, `cellSeriesExpr`, `trendWhere`,
+`seriesLabels`, `entityAgg`, `handleChartEntityTrend`, `TREND_MAX_SERIES`),
+`electron/preload.ts`, `src/ipc/ipcClient.ts` (`chartEntityTrend`), `src/types/index.ts`
+(`EntityTrendData`), `src/store/useAppStore.ts` (`chartMode "entity"`, `entityTrendMap`,
+`refreshEntityTrend`, `refreshChart`), `src/design/tokens.ts` (`SERIES_PALETTE`),
+`src/components/KPIChart.tsx` (`EntityTrendChart`, `EntityTooltip`), test:
+`electron/entityTrend.itest.ts`.
+
+### Masalah
+
+`Timeline` (§23) menggambar **satu garis agregat** untuk seluruh scope. Itu jawaban yang
+benar untuk “bagaimana kondisi jaringan” dan jawaban yang salah untuk “yang mana yang
+menarik turun”: satu cell yang anjlok separuh **hilang ke dalam rata-rata** tetangganya.
+Pada fixture integration test, tiga cell 10% / 90% / 20% di satu site meringkas jadi
+**40%** — angka yang tidak dimiliki satu cell pun.
+
+### Toggle
+
+`ChartModeToggle` kini tiga: **Timeline** · **Day Compare** · **Per Object**. Objek yang
+digambar ditentukan **scope di sidebar**:
+
+| Scope | Satu garis = | Legend |
+|-------|--------------|--------|
+| **enodeb** | tiap **cell** di bawah eNodeB yang dicentang | `eNodeBID_CI` (mis. `155034_53`) |
+| **cluster** | tiap cluster yang dicentang | nama cluster |
+| **cell** | tiap cell yang dicentang | `eNodeBID_CI` |
+| **all** (tak punya seleksi) | tiap cluster | nama cluster |
+
+Label cell memakai **kunci majemuk** `enodeb_id || '_' || cell_id`, bukan Local Cell ID
+saja: `cell_id` **tidak unik antar-site**, jadi cell 1 milik dua eNodeB harus menjadi dua
+garis — bukan satu rata-rata yang tak dimiliki keduanya. Bila kedua bagian kosong, label
+jatuh ke `entity_cell`; tanpa `coalesce` satu kolom NULL akan meruntuhkan seluruh label
+jadi NULL dan menyeret semua baris semacam itu ke satu seri tanpa nama.
+
+### Kolom filter ≠ kolom grouping
+
+Ini perbedaan tunggal yang membuatnya tak bisa memakai `buildCtx`/`whereClause`. Mencentang
+tiga eNodeB lalu meminta cell-nya berarti “baris yang `entity_enodeb`-nya salah satu dari
+tiga ini, satu garis per cell di bawahnya” — **filter tetap di level eNodeB sementara kunci
+seri turun ke cell**. `whereClause` memakai satu kolom untuk kedua tugas, yang di sini akan
+mencocokkan label cell dengan nama eNodeB dan mengembalikan kosong. `TrendCtx` karena itu
+membawa `filterCol` terpisah dari `entityCol`.
+
+Di scope eNodeB sumbernya **sengaja `cell_counters`** walau file counter eNodeB dimuat
+(yang akan dipilih `buildCtx`): tabel eNodeB tak punya cell untuk dipecah, dan counter
+eNodeB toh sampai ke baris cell lewat **pewarisan saat parse**. Konsekuensinya angka di
+mode ini bisa berbeda dari tabel KPI scope eNodeB — memang beda pertanyaan.
+
+### Cap 20 garis, diterapkan di SQL
+
+Scope cell tanpa seleksi cocok dengan **seluruh** cell di file (4626 pada dataset ini), dan
+kedua ujung patah pada ukuran itu: palet berulang jauh sebelum sana sehingga legend berhenti
+mengidentifikasi apa pun, dan payload-nya `series × jam` nilai. Karena itu daftar objek
+di-query lebih dulu (`seriesLabels` — satu kolom, tanpa ekspresi KPI, `ORDER BY` nama), lalu
+20 pertama dijadikan `IN (...)` pada query sebenarnya — **baris-baris itu tak pernah keluar
+dari DuckDB**. Panel menulis `20 cells of 4626`; memotong diam-diam akan membuat chart
+mengklaim sesuatu yang tidak benar.
+
+`SERIES_PALETTE` (20 warna) dipakai menggantikan `CHART_PALETTE` (10) justru karena di mode
+ini **warna adalah satu-satunya pembeda garis**. Panjangnya sama dengan cap ⇒ tak mungkin ada
+dua garis sewarna dalam satu panel. Urutannya berselang-seling keluarga warna, sebab objek
+yang berurutan biasanya cell bersaudara di satu site. Warna itu muncul di **chip legend**
+bersama namanya (di luar area plot: legend bawaan Recharts akan memakan sebagian besar tinggi
+panel dan tak bisa di-scroll).
+
+### Tanpa framing Before/After — di kedua tab
+
+Mode ini tak pernah menggambar pita periode, gradient B/A, maupun pill Before/After/Δ,
+termasuk di tab **Chart**. Alasannya sama dengan mode dual §36: pita periode menuntut kanal
+warna yang sudah dipakai objek, dan pill yang meringkas seluruh scope di atas chart berisi
+20 objek adalah kekeliruan §39 dalam bentuk baru. Pemilih **2nd KPI** (§36) dan pemilih
+**jenis chart** (§35) juga tak ditampilkan — satu KPI, garis saja, sesuai definisi mode.
+
+### Yang ikut, dan yang tidak
+
+| Ikut | Catatan |
+|------|---------|
+| **Roll-up cluster** (§41) | di scope cluster tiap garis dihitung dengan roll-up yang sama seperti tabel (median 20% vs weighted 40% pada fixture) |
+| **Granularity daily + busy hour** (§28) | satu titik per hari per objek; busy hour tetap **weighted & scope-wide** — jam puncak jaringan, bukan jam puncak satu garis |
+| **Chip cluster, Y-axis (§19), 1/2 kolom + resize (§22), export CSV** | tak ada perubahan perilaku |
+
+| **Tidak** ikut | Alasan |
+|----------------|--------|
+| Slot KPI kedua / dual axis (§36) | mode ini **adalah** satu KPI banyak seri; sumbu kedua akan menumpuk dua kanal identitas |
+| Jenis chart Line/Bar/Area (§35) | 20 seri bar akan saling menutup; line adalah satu-satunya mark yang terbaca di sini |
+| Day Compare | mode itu sudah memakai kanal warnanya untuk satu seri per hari (§20) |
+
+`refreshChart` di store adalah **satu titik dispatch** untuk ketiga mode, menggantikan
+rantai `if (chartMode === "timeline") ... else if ("dayCompare")` yang tersebar di lima
+tempat — sebuah mode baru tak bisa lagi terlupakan di salah satunya.
+
+### Keamanan
+
+Tak ada permukaan baru: `scopeSel` tetap melewati `sqlStr`, `scopeFilter` lewat `safeScope`,
+roll-up lewat `safeRollup`, dan label objek — walau berasal dari query sendiri — di-`sqlStr`
+juga saat dipakai membatasi query kedua. Ekspresi label dibangun dari **nama kolom tetap**
+milik skema, bukan dari input. `ALLOWED_FUNCS` **tidak** ditambah.
+
+> **Verifikasi:** `electron/entityTrend.itest.ts` (14 test, engine DuckDB asli lewat handler
+> IPC sungguhan). Fixture: dua site, lima cell, tiga jam di dua hari, dengan Local Cell ID 1
+> ada di **kedua** site. Yang dipatok: eNodeB terpilih pecah jadi `155034_1/2/3` dengan nilai
+> per-cell `[10,12] [90,92] [20,22]`; **negative control** menuntut agregat site (`40`, yang
+> diverifikasi lewat `kpi:chartTimeline` di window yang sama) **tidak** muncul sebagai garis
+> mana pun — kalau grouping runtuh ke eNodeB, test ini gagal; cell bernomor sama di dua site
+> tetap dua garis; scope cluster memberi `C1 [40,42]` / `C2 [50,52]`, dan `median` memberi
+> `[20,22]`; chip cluster + JOIN multi-cluster (cell milik dua cluster ikut menghitung di
+> keduanya); daily memberi satu titik per hari; seleksi tak cocok → nol seri, bukan error;
+> `scopeSel` berisi `'; DROP TABLE cell_counters; --` tetap jadi string biasa dan tabel masih
+> ada sesudahnya; scope tak dikenal mendarat di cluster; cap memberi 20 dari 25 dengan label
+> unik dan terurut. UI dikemudikan lewat DOM di harness sementara: 20 garis dengan **20 warna
+> unik** yang cocok dengan chip legend, header `20 cells of 25 · 48 points`, tooltip terurut
+> menurun + “+8 more”, dan tab Chart mode Timeline **terbukti tak berubah** (pita B/A +
+> gradient utuh). Jalankan `npm run test:integration` (§34).
 
 ---
 

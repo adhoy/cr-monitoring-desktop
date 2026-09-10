@@ -1922,6 +1922,305 @@ async function handleChartTimeline(_event: IpcMainInvokeEvent, req: {
 }
 
 /* ------------------------------------------------------------------ */
+/* Handler: kpi:chartEntityTrend                                       */
+/* ------------------------------------------------------------------ */
+
+interface EntityTrendData {
+  labels: number[]
+  datasets: { label: string; data: (number | null)[] }[]
+  unit: string
+  name: string
+  /** What ONE line stands for — the renderer says so next to the legend. */
+  level: 'cell' | 'enodeb' | 'cluster'
+  /** Distinct objects the filter matched, BEFORE the display cap. */
+  total: number
+}
+
+/**
+ * How many lines a panel will draw at most. A cell-scope chart with nothing
+ * ticked matches every cell in the file (4600+ on this dataset), and both ends
+ * break at that size: the palette repeats long before then so the legend stops
+ * identifying anything, and the payload would be series x hours values. The cap
+ * is applied in SQL (see `seriesLabels`) so the rows never leave DuckDB, and the
+ * renderer says "showing 20 of N" rather than truncating silently.
+ */
+const TREND_MAX_SERIES = 20
+
+/**
+ * Query shape for the per-object trend, which differs from `buildCtx` in one
+ * decisive way: the column the scope selection FILTERS on is not the column the
+ * chart GROUPS by.
+ *
+ * Ticking three eNodeBs and asking for their cells means "rows where
+ * entity_enodeb is one of these three, one line per cell underneath" — so the
+ * filter stays at eNodeB level while the series key drops to the cell. Feeding
+ * both jobs to one column (as `whereClause` does) would match cell labels
+ * against eNodeB names and return nothing.
+ */
+interface TrendCtx extends QueryCtx {
+  /** Column the sidebar's `scopeSel` is matched against ('' = no filter). */
+  filterCol: string
+  level: 'cell' | 'enodeb' | 'cluster'
+}
+
+/**
+ * `enodeb_id || '_' || cell_id` — the compound key that actually identifies a
+ * cell (a Local Cell ID is not unique across eNodeBs), and also how the legend
+ * labels it. Both halves are coalesced because a row missing one would otherwise
+ * collapse the whole label to NULL and pull every such row into a single
+ * nameless series; when both are empty the cell's own name is used instead.
+ */
+function cellSeriesExpr(p: string): string {
+  const enb = `coalesce(${p}enodeb_id, '')`
+  const ci = `coalesce(${p}cell_id, '')`
+  return `CASE WHEN ${enb} = '' AND ${ci} = '' THEN ${p}entity_cell ELSE ${enb} || '_' || ${ci} END`
+}
+
+function buildTrendCtx(scope: ScopeFilter, cluster: string): TrendCtx {
+  const clusterActive = !!cluster && cluster !== 'all'
+
+  // Cell-level breakdown: one line per cell, for cell scope and eNodeB scope
+  // alike. At eNodeB scope this deliberately reads cell_counters even when an
+  // eNodeB counter file is loaded (which `buildCtx` would have preferred) —
+  // that table has no cells to break down, and eNodeB counters reach the cell
+  // rows anyway through the parse-time inheritance.
+  if ((scope === 'cell' || scope === 'enodeb') && state.hasCell) {
+    const joined = clusterActive && state.hasMultiCluster
+    const p = joined ? 'co.' : ''
+    return {
+      from: joined
+        ? 'cell_counters co JOIN cell_clusters cc ON co.enodeb_id = cc.enodeb_id AND co.cell_id = cc.cell_id'
+        : 'cell_counters',
+      tsCol: `${p}ts`,
+      clusterCol: joined ? 'cc.cluster' : 'cluster',
+      entityCol: cellSeriesExpr(p),
+      memberCol: `${p}entity_cell`,
+      filterCol: scope === 'cell' ? `${p}entity_cell` : `${p}entity_enodeb`,
+      level: 'cell',
+    }
+  }
+  if (!state.hasCell) {
+    // eNodeB file only: the eNodeB is the finest object there is, so it becomes
+    // the line (and cluster scope still groups those eNodeBs into clusters).
+    const byCluster = scope === 'cluster' || scope === 'all'
+    const col = byCluster ? 'entity_cluster' : 'entity_enodeb'
+    return {
+      from: 'enodeb_counters',
+      tsCol: 'ts',
+      clusterCol: 'cluster',
+      entityCol: col,
+      memberCol: 'entity_enodeb',
+      filterCol: scope === 'all' ? '' : col,
+      level: byCluster ? 'cluster' : 'enodeb',
+    }
+  }
+  // Cluster scope — and `all`, which has no selection of its own and so shows
+  // every cluster: one line per cluster. A cell in two clusters is counted in
+  // both, through the same JOIN the KPI table uses.
+  const joined = state.hasMultiCluster
+  const p = joined ? 'co.' : ''
+  const col = joined ? 'cc.cluster' : 'entity_cluster'
+  return {
+    from: joined
+      ? 'cell_counters co JOIN cell_clusters cc ON co.enodeb_id = cc.enodeb_id AND co.cell_id = cc.cell_id'
+      : 'cell_counters',
+    tsCol: `${p}ts`,
+    clusterCol: joined ? 'cc.cluster' : 'cluster',
+    entityCol: col,
+    memberCol: `${p}entity_cell`,
+    filterCol: scope === 'all' ? '' : col,
+    level: 'cluster',
+  }
+}
+
+/** WHERE for the trend: window + cluster chip + the scope selection, on `filterCol`. */
+function trendWhere(
+  ctx: TrendCtx,
+  win: { startTs: number; endTs: number },
+  cluster: string,
+  scopeSel: string[],
+  tsFilter?: number[] | null,
+  series?: string[] | null
+): string {
+  const parts = [`${ctx.tsCol} >= ${win.startTs}`, `${ctx.tsCol} < ${win.endTs}`]
+  if (cluster && cluster !== 'all') parts.push(`${ctx.clusterCol} = ${sqlStr(cluster)}`)
+  if (ctx.filterCol && scopeSel.length) {
+    parts.push(`${ctx.filterCol} IN (${scopeSel.map(sqlStr).join(',')})`)
+  }
+  if (tsFilter) parts.push(tsFilter.length ? `${ctx.tsCol} IN (${tsFilter.join(',')})` : '1 = 0')
+  // Narrowing to the capped label set keeps series x hours rows inside DuckDB.
+  if (series) parts.push(series.length ? `${ctx.entityCol} IN (${series.map(sqlStr).join(',')})` : '1 = 0')
+  return parts.join(' AND ')
+}
+
+/**
+ * Every distinct object the filter matches, sorted by name. Cheap (one column,
+ * no KPI expressions) and it runs first so the cap becomes a WHERE on the real
+ * query instead of rows thrown away in JS.
+ */
+async function seriesLabels(c: any, ctx: TrendCtx, where: string): Promise<string[]> {
+  const rows = await allP(c, `SELECT DISTINCT ${ctx.entityCol} AS s FROM ${ctx.from} WHERE ${where} ORDER BY s`)
+  return rows.map((r: any) => String(r.s ?? '')).filter((s: string) => s !== '')
+}
+
+/**
+ * KPI values per object, optionally per hour → Map<kpiId, Map<series, Map<ts,val>>>.
+ *
+ * With `withTs` false the time key is 0 and the caller stamps the bucket itself
+ * (the daily path, which runs one window per day the way the Timeline does).
+ * The distribution roll-up (§41) still only applies at cluster scope, where the
+ * line IS a cluster and its members are the cells inside it; a cell-level line
+ * has no population under it, so it stays weighted.
+ */
+async function entityAgg(
+  c: any,
+  ctx: TrendCtx,
+  where: string,
+  kpis: KpiFormula[],
+  scope: ScopeFilter,
+  rollup: ClusterRollup,
+  withTs: boolean
+): Promise<Map<string, Map<string, Map<number, number | null>>>> {
+  const out = new Map<string, Map<string, Map<number, number | null>>>()
+  for (const k of kpis) out.set(k.kpi_id, new Map())
+  if (!kpis.length) return out
+
+  const put = (kpiId: string, s: string, t: number, v: number | null) => {
+    const perSeries = out.get(kpiId)!
+    let m = perSeries.get(s)
+    if (!m) perSeries.set(s, (m = new Map()))
+    m.set(t, v)
+  }
+
+  const tsSel = withTs ? `, ${ctx.tsCol} AS t` : ''
+  const tsKey = withTs ? `, ${ctx.tsCol}` : ''
+  const split = rollupActive(scope, rollup) ? splitByRollup(kpis) : { dist: [], wtd: kpis }
+
+  if (split.wtd.length) {
+    const rows = await allP(
+      c,
+      `SELECT ${ctx.entityCol} AS s${tsSel}, ${kpiSelectExprs(split.wtd)} FROM ${ctx.from} WHERE ${where} GROUP BY ${ctx.entityCol}${tsKey}`
+    )
+    for (const row of rows) {
+      const s = String(row.s ?? '')
+      const t = withTs ? Number(row.t) : 0
+      split.wtd.forEach((k, i) => put(k.kpi_id, s, t, cleanNumber(row[`k${i}`])))
+    }
+  }
+  if (split.dist.length) {
+    const extra = [{ expr: ctx.entityCol, alias: '__e' }, ...(withTs ? [{ expr: ctx.tsCol, alias: '__t' }] : [])]
+    const cte = memberCte(ctx, where, split.dist, extra)
+    const keys = withTs ? '__e, __t' : '__e'
+    const sel = withTs ? '__e AS s, __t AS t' : '__e AS s'
+    const rows = await allP(c, `WITH m AS (${cte}) SELECT ${sel}, ${rollupSelectExprs(split.dist, rollup)} FROM m GROUP BY ${keys}`)
+    for (const row of rows) {
+      const s = String(row.s ?? '')
+      const t = withTs ? Number(row.t) : 0
+      split.dist.forEach((k, i) => put(k.kpi_id, s, t, cleanNumber(row[`k${i}`])))
+    }
+  }
+  return out
+}
+
+/**
+ * One KPI, one line per object (§44): the cells under the selected eNodeBs, the
+ * selected cells, or the selected clusters — whichever the scope names. Unlike
+ * `kpi:chartTimeline`, which collapses the whole scope into a single aggregate
+ * line, this keeps the objects apart, so one degraded cell stays visible instead
+ * of being averaged into its neighbours.
+ */
+async function handleChartEntityTrend(_event: IpcMainInvokeEvent, req: {
+  kpis: KpiFormula[]
+  scopeFilter: ScopeFilter
+  scopeSel: string[]
+  cluster: string
+  range: { startTs: number; endTs: number }
+  granularity?: 'hourly' | 'daily'
+  dailyMode?: 'normal' | 'busyHour'
+  busyHourKpi?: KpiFormula | null
+  clusterRollup?: ClusterRollup
+}) {
+  const c = getConn()
+  req.scopeFilter = safeScope(req.scopeFilter)
+  req.range = safeWin(req.range, 'range')
+  const rollup = safeRollup(req.clusterRollup)
+  const entityTrendData: Record<string, EntityTrendData> = {}
+  if (!req.kpis.length) return { entityTrendData }
+
+  const ctx = buildTrendCtx(req.scopeFilter, req.cluster)
+  const scopeSel = Array.isArray(req.scopeSel) ? req.scopeSel.map(String) : []
+
+  // The object list is resolved over the WHOLE range once, not per day: a cell
+  // with rows on only some days still deserves one stable line — and one stable
+  // colour — across the chart.
+  const allLabels = await seriesLabels(c, ctx, trendWhere(ctx, req.range, req.cluster, scopeSel))
+  const labelsUsed = allLabels.slice(0, TREND_MAX_SERIES)
+  const total = allLabels.length
+
+  const emit = (k: KpiFormula, xs: number[], get: (s: string, x: number) => number | null) => {
+    entityTrendData[k.kpi_id] = {
+      labels: xs,
+      datasets: labelsUsed.map((s) => ({ label: s, data: xs.map((x) => get(s, x)) })),
+      unit: k.unit,
+      name: k.display_name,
+      level: ctx.level,
+      total,
+    }
+  }
+  if (!labelsUsed.length) {
+    for (const k of req.kpis) emit(k, [], () => null)
+    return { entityTrendData }
+  }
+
+  // Hourly: one query, bucketed by the row's own timestamp.
+  if (req.granularity !== 'daily') {
+    const where = trendWhere(ctx, req.range, req.cluster, scopeSel, null, labelsUsed)
+    const perKpi = await entityAgg(c, ctx, where, req.kpis, req.scopeFilter, rollup, true)
+    for (const k of req.kpis) {
+      const bySeries = perKpi.get(k.kpi_id) ?? new Map<string, Map<number, number | null>>()
+      const tsSet = new Set<number>()
+      for (const m of bySeries.values()) for (const t of m.keys()) tsSet.add(t)
+      const xs = Array.from(tsSet).sort((a, b) => a - b)
+      emit(k, xs, (s, t) => bySeries.get(s)?.get(t) ?? null)
+    }
+    return { entityTrendData }
+  }
+
+  // Daily: one point per local day per object — the whole day, or that day's
+  // network busy hour. Same day loop as the Timeline's daily path (§28), so the
+  // two views' x-axes line up.
+  const busy = req.dailyMode === 'busyHour' && !!req.busyHourKpi
+  const days = enumLocalDays(req.range.startTs, req.range.endTs)
+  const perKpiDay = new Map<string, Map<string, Map<number, number | null>>>()
+  for (const k of req.kpis) perKpiDay.set(k.kpi_id, new Map())
+  for (const dayTs of days) {
+    const win = { startTs: Math.max(dayTs, req.range.startTs), endTs: Math.min(localDayEnd(dayTs), req.range.endTs) }
+    let tsFilter: number[] | null = null
+    if (busy && req.busyHourKpi) {
+      // Weighted and scope-wide, as everywhere else: the busy hour is the hour
+      // the network peaks, not the hour one line peaks.
+      tsFilter = await busyHoursForWindow(c, req.scopeFilter, req.scopeSel, req.cluster, req.busyHourKpi, win)
+    }
+    const where = trendWhere(ctx, win, req.cluster, scopeSel, tsFilter, labelsUsed)
+    const perKpi = await entityAgg(c, ctx, where, req.kpis, req.scopeFilter, rollup, false)
+    for (const k of req.kpis) {
+      const dst = perKpiDay.get(k.kpi_id)!
+      const src = perKpi.get(k.kpi_id) ?? new Map<string, Map<number, number | null>>()
+      for (const s of labelsUsed) {
+        let m = dst.get(s)
+        if (!m) dst.set(s, (m = new Map()))
+        m.set(dayTs, src.get(s)?.get(0) ?? null)
+      }
+    }
+  }
+  for (const k of req.kpis) {
+    const bySeries = perKpiDay.get(k.kpi_id)!
+    emit(k, days, (s, d) => bySeries.get(s)?.get(d) ?? null)
+  }
+  return { entityTrendData }
+}
+
+/* ------------------------------------------------------------------ */
 /* Handler: kpi:chartDayCompare                                        */
 /* ------------------------------------------------------------------ */
 
@@ -2266,6 +2565,7 @@ export function registerDuckDBHandlers() {
   ipcMain.handle('kpi:query', (event, req) => handleQuery(event, req))
   ipcMain.handle('kpi:chartOverlay', (event, req) => handleChartOverlay(event, req))
   ipcMain.handle('kpi:chartTimeline', (event, req) => handleChartTimeline(event, req))
+  ipcMain.handle('kpi:chartEntityTrend', (event, req) => handleChartEntityTrend(event, req))
   ipcMain.handle('kpi:chartDayCompare', (event, req) => handleChartDayCompare(event, req))
   ipcMain.handle('kpi:exportRaw', (event, req) => handleExportRaw(event, req))
 }
