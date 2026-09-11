@@ -29,9 +29,9 @@ DuckDB sudah ikut terkompilasi di dalam installer, jadi **tidak perlu** Node, Vi
 1. Di PC developer, build installer-nya:
    ```bash
    npm run build:win
-   # Output: release/KPI Monitor Setup 1.1.0.exe  (NSIS installer)
+   # Output: release/KPI Monitor Setup 1.17.0.exe  (NSIS installer)
    ```
-2. Salin file `release/KPI Monitor Setup 1.1.0.exe` ke PC tujuan (USB / share / download).
+2. Salin file `release/KPI Monitor Setup 1.17.0.exe` ke PC tujuan (USB / share / download).
 3. Jalankan installer → ikuti wizard → aplikasi terpasang & bisa dibuka dari Start Menu.
 
 > File CSV (Cell, eNodeB, Cell List, Formula KPI) dipilih pengguna lewat dialog di aplikasi —
@@ -98,7 +98,7 @@ npm run dev
 
 ### Membuat installer di PC ini (opsional)
 ```bash
-npm run build:win        # → release/KPI Monitor Setup 1.1.0.exe
+npm run build:win        # → release/KPI Monitor Setup 1.17.0.exe
 ```
 Sebelum build, sediakan ikon (lihat `CLAUDE.md` §15): `public/icon.ico` (wajib untuk Windows).
 
@@ -108,11 +108,17 @@ Sebelum build, sediakan ikon (lihat `CLAUDE.md` §15): `public/icon.ico` (wajib 
 
 | Item | Versi |
 |------|-------|
+| Aplikasi | **1.17.0** |
 | OS | Windows 11 x64 |
-| Node.js | v24.13.1 (x64) |
-| Electron | 31.7.7 |
+| Node.js | v24.19.0 (x64) |
+| Electron | **43.2.0** (Node ABI 148) |
 | DuckDB (npm) | 1.4.4 (core v1.4.4) |
 | Visual Studio | Community 2026 (v18.6) + workload C++ |
+
+> ⚠️ **Electron dinaikkan dari 31 → 43 sejak v1.10.0.** ABI native ikut berubah, jadi `npm run rebuild`
+> **wajib** diulang setelah menarik perubahan itu — tanpa itu aplikasi gagal start. Patch
+> `patches/duckdb+1.4.4.patch` kini berisi **dua** perbaikan (guard `fmt/format.h` + `/std:c++17` di
+> `binding.gyp` DuckDB); keduanya ter-apply otomatis lewat `postinstall`. Lihat `CLAUDE.md` §33.1.
 
 ---
 
@@ -124,6 +130,7 @@ Sebelum build, sediakan ikon (lihat `CLAUDE.md` §15): `public/icon.ico` (wajib 
 | `error C2039: 'checked_array_iterator' is not a member of 'stdext'` | `fmt` bundled DuckDB pakai API MSVC yang dihapus di toolset baru | Sudah ditangani patch `patches/duckdb+1.4.4.patch` (apply otomatis via `postinstall`). Jika hilang, jalankan `npx patch-package`. |
 | `Cannot find module '…/duckdb/lib/binding/duckdb.node'` saat `npm run dev` | DuckDB belum dikompilasi untuk Electron | Jalankan `npm run rebuild`, lalu ulangi `npm run dev`. |
 | `python` tidak ditemukan / node-gyp gagal | Python 3 belum ada di PATH | Install Python 3 dan pastikan ada di PATH. |
-| Patch tidak ter-apply / versi duckdb berubah | `duckdb` ter-resolve ke versi lain dari `1.4.4` | Regen patch: `npx patch-package duckdb --include 'format\.h$'`. |
+| `error C2666` / `[synthesized expression 'y == x']` di `icu_66::Measure` | Header Electron 43 meminta **C++20**; ICU 66 bundled DuckDB tidak C++20-clean | Sudah ditangani patch `/std:c++17` di `binding.gyp` DuckDB (bagian dari `patches/duckdb+1.4.4.patch`). Jalankan `npx patch-package` lalu `npm run rebuild`. |
+| Patch tidak ter-apply / versi duckdb berubah | `duckdb` ter-resolve ke versi lain dari `1.4.4` | Regen **kedua** patch: `npx patch-package duckdb --include '(format\.h\|binding\.gyp)$'`. |
 
 Untuk diagnosa lebih dalam, buka DevTools di window Electron (`Ctrl+Shift+I`) — lihat `CLAUDE.md` §13 (PERF_TIMING).
