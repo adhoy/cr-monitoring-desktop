@@ -318,11 +318,26 @@ function findTimeKey(lower: Record<string, string>): string | undefined {
   return lower['start time'] ?? lower['timestamp'] ?? lower['time'] ?? lower['date']
 }
 
+/**
+ * Lowercased header names that are never counters. Every spelling the key
+ * detection reads (findTimeKey, detectSystem/resolveCell, the eNodeB-file
+ * lookups) belongs here: one that is read as identity but missing from this set
+ * is ALSO kept as a counter — inherited into cell_counters, summed in the
+ * cluster-level export and offered as an auto-KPI (§46). Matching is on the
+ * exact name, so a counter that merely contains one of these words stays.
+ */
 const NON_COUNTER = new Set([
   'start time', 'timestamp', 'time', 'date', 'period(min)', 'period', 'ne name', 'cell', 'cell_id', 'enodeb_id', 'cluster',
+  // Huawei PRS exports spell the granularity column with a space.
+  'period (min)',
   // 5G (NRDUCELL) / 2G (GCELL) identity columns — these carry cell/eNodeB
   // identity, not measurements, so they must never be treated as counters.
   'nrducell', 'gcell', 'lac', 'ci',
+  // eNodeB counter files: `eNodeB ID` / `NE_Name` spellings of the key.
+  'enodeb id', 'ne_name',
+  // resolveCell's 4G fallback, for cell files without a `Cell` compound column.
+  'cell_name', 'cell name', 'local cell id', 'cellid', 'enodebid',
+  'enodeb_name', 'enodeb function name', 'cell_type', 'cell fdd tdd indication',
 ])
 const META_FIELDS = new Set([
   'ts', 'cell_name', 'cell_id', 'enodeb_id', 'enodeb_name', 'ne_name', 'cell_type', 'cluster', 'entity_cell', 'entity_enodeb', 'entity_cluster',
