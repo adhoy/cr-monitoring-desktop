@@ -227,6 +227,20 @@ export function aggExpr(op: AggOp, col: string): string {
   return `${safeAgg(op)}(${col})`
 }
 
+/**
+ * Constrain an IPC-supplied list of names — the clusters a raw export is limited
+ * to (CLAUDE.md §45). `null`/`undefined` means "no filter". Anything else that is
+ * not an array fails **closed** to an empty list, which the export turns into
+ * "match nothing": a malformed filter must never widen into exporting every row.
+ * Non-string entries are dropped and duplicates collapsed; the survivors are still
+ * only ever interpolated through `sqlStr`.
+ */
+export function safeNameList(v: unknown): string[] | null {
+  if (v == null) return null
+  if (!Array.isArray(v)) return []
+  return [...new Set(v.filter((x): x is string => typeof x === 'string'))]
+}
+
 /* ------------------------------------------------------------------ */
 /* Output escaping / file naming                                       */
 /* ------------------------------------------------------------------ */

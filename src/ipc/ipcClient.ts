@@ -84,6 +84,11 @@ export interface ExportRawParams {
    * `level === 'cluster'`; anything missing falls back to SUM.
    */
   counterAgg?: Record<string, AggOp>
+  /**
+   * (§45) Export only the cells (or eNodeBs) that belong to these clusters. Omit
+   * for every row; an empty array exports nothing.
+   */
+  clusters?: string[]
 }
 
 export interface ExportRawResult {

@@ -19,6 +19,7 @@ import {
   safeExportLevel,
   safeAgg,
   aggExpr,
+  safeNameList,
   csvEsc,
   type ScopeFilter,
   type ClusterRollup,
@@ -317,11 +318,26 @@ function findTimeKey(lower: Record<string, string>): string | undefined {
   return lower['start time'] ?? lower['timestamp'] ?? lower['time'] ?? lower['date']
 }
 
+/**
+ * Lowercased header names that are never counters. Every spelling the key
+ * detection reads (findTimeKey, detectSystem/resolveCell, the eNodeB-file
+ * lookups) belongs here: one that is read as identity but missing from this set
+ * is ALSO kept as a counter — inherited into cell_counters, summed in the
+ * cluster-level export and offered as an auto-KPI (§46). Matching is on the
+ * exact name, so a counter that merely contains one of these words stays.
+ */
 const NON_COUNTER = new Set([
   'start time', 'timestamp', 'time', 'date', 'period(min)', 'period', 'ne name', 'cell', 'cell_id', 'enodeb_id', 'cluster',
+  // Huawei PRS exports spell the granularity column with a space.
+  'period (min)',
   // 5G (NRDUCELL) / 2G (GCELL) identity columns — these carry cell/eNodeB
   // identity, not measurements, so they must never be treated as counters.
   'nrducell', 'gcell', 'lac', 'ci',
+  // eNodeB counter files: `eNodeB ID` / `NE_Name` spellings of the key.
+  'enodeb id', 'ne_name',
+  // resolveCell's 4G fallback, for cell files without a `Cell` compound column.
+  'cell_name', 'cell name', 'local cell id', 'cellid', 'enodebid',
+  'enodeb_name', 'enodeb function name', 'cell_type', 'cell fdd tdd indication',
 ])
 const META_FIELDS = new Set([
   'ts', 'cell_name', 'cell_id', 'enodeb_id', 'enodeb_name', 'ne_name', 'cell_type', 'cluster', 'entity_cell', 'entity_enodeb', 'entity_cluster',
@@ -2345,6 +2361,9 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   // operator each auto-KPI uses in the sidebar. Values are validated by
   // `safeAgg`; keys are only ever *looked up*, never used to build SQL.
   counterAgg?: Record<string, string>
+  // (§45) Only the cells (or eNodeBs) belonging to these clusters. Absent ⇒ no
+  // filter; an empty list matches nothing. Validated by `safeNameList`.
+  clusters?: string[]
 }) {
   const logs: LogEntry[] = []
   const c = getConn()
@@ -2459,6 +2478,41 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
     )
     tsClause += busyTs.length ? ` AND ${tsCol} IN (${busyTs.join(',')})` : ' AND 1 = 0'
   }
+
+  // (§45) Cluster filter. The busy hour above is deliberately computed BEFORE it,
+  // over the whole source: a filtered file is then exactly the unfiltered file
+  // with the other clusters' rows removed — no surviving row changes value or
+  // hour just because its neighbours were left out (and it matches the KPI
+  // table, whose busy hour is network-wide too, §28).
+  //
+  // Membership is "any cluster the entity belongs to", the same rule the Scope
+  // list's cell-count badge uses, so a cell that is in CL_X and CORE comes out
+  // under either. An empty list matches nothing rather than everything.
+  const onlyClusters = safeNameList(req.clusters)
+  let clusterClause = ''
+  if (onlyClusters) {
+    const inList = onlyClusters.map(sqlStr).join(',')
+    if (!onlyClusters.length) {
+      clusterClause = '1 = 0'
+    } else if (byCluster) {
+      // One row per cluster: keep only the chosen clusters' rows — through the
+      // JOIN, so a cell's second cluster is filterable on its own.
+      clusterClause = `${cctx.clusterCol} IN (${inList})`
+    } else if (!useCell) {
+      // enodeb_counters holds only an eNodeB's FIRST cluster; the full membership
+      // lives in the export lookup. Keys come from parsed state, never the renderer.
+      const ids: string[] = []
+      for (const [id, slots] of clusterMap) if (slots.some((cl) => cl && onlyClusters.includes(cl))) ids.push(id)
+      clusterClause = ids.length ? `enodeb_id IN (${ids.map(sqlStr).join(',')})` : '1 = 0'
+    } else if (state.hasMultiCluster) {
+      clusterClause =
+        `EXISTS (SELECT 1 FROM cell_clusters cc WHERE cc.enodeb_id = cell_counters.enodeb_id` +
+        ` AND cc.cell_id = cell_counters.cell_id AND cc.cluster IN (${inList}))`
+    } else {
+      clusterClause = `entity_cluster IN (${inList})`
+    }
+  }
+  const whereSql = clusterClause ? `${tsClause} AND ${clusterClause}` : tsClause
   // Cluster level: the SAME KPI expressions, evaluated over a real group this
   // time — `SUM(a)/SUM(b)` over every cell-hour in the cluster-hour, which is
   // the weighted cluster value the table shows. Counters get the operator the
@@ -2479,12 +2533,12 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
       ...counters.map((col) => `${aggExpr(aggOf(col), quoteIdent(col))} AS ${quoteIdent(col)}`),
     ]
     sql =
-      `SELECT ${parts.join(', ')} FROM ${cctx.from} WHERE ${tsClause}` +
+      `SELECT ${parts.join(', ')} FROM ${cctx.from} WHERE ${whereSql}` +
       ` GROUP BY ${cctx.clusterCol}, ${cctx.tsCol} ORDER BY ${cctx.tsCol}, ${cctx.clusterCol}`
   } else {
     sql = kpiExprs.length
-      ? `SELECT ${selectList}, ${kpiExprs.join(', ')} FROM ${table} WHERE ${tsClause} GROUP BY ALL ORDER BY ts`
-      : `SELECT ${selectList} FROM ${table} WHERE ${tsClause} ORDER BY ts`
+      ? `SELECT ${selectList}, ${kpiExprs.join(', ')} FROM ${table} WHERE ${whereSql} GROUP BY ALL ORDER BY ts`
+      : `SELECT ${selectList} FROM ${table} WHERE ${whereSql} ORDER BY ts`
   }
   const rows = await allP(c, sql)
 
@@ -2545,7 +2599,8 @@ async function handleExportRaw(event: IpcMainInvokeEvent, req: {
   log(
     logs,
     'info',
-    `Raw data export (${byCluster ? 'per cluster' : useCell ? 'per cell' : 'per eNodeB'}): ` +
+    `Raw data export (${byCluster ? 'per cluster' : useCell ? 'per cell' : 'per eNodeB'}` +
+      `${onlyClusters ? `, ${onlyClusters.length} cluster(s): ${onlyClusters.join(', ')}` : ''}): ` +
       `${total} rows × ${header.length} columns → ${req.filePath}`
   )
   return { rowCount: total, columns: header.length, filePath: req.filePath, logs }

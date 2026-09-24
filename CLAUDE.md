@@ -1,6 +1,6 @@
 # PRD — KPI Monitoring Desktop (Electron + DuckDB)
-**Version**: 1.17.0
-**Last Updated**: 2026-09-10
+**Version**: 1.18.1
+**Last Updated**: 2026-09-17
 **Parent Project**: `cr-monitoring-web` (browser version)
 
 ---
@@ -103,7 +103,8 @@ cr-monitoring-desktop/
 │   │   ├── DataTable.tsx
 │   │   ├── Header.tsx       ← DIMODIFIKASI (v1.6.0): tombol "Export Raw Data" (buka RawExportPage)
 │   │   ├── KPIChart.tsx     ← DIMODIFIKASI (v1.1.0): toggle dynamic Y-axis (Auto-fit/0-based)
-│   │   ├── RawExportPage.tsx ← BARU (v1.2.0/§27): overlay export raw rows → CSV (native save dialog)
+│   │   ├── MultiSelect.tsx  ← BARU (v1.18.0/§45): checklist ber-search + badge, dipakai Sidebar & filter cluster Export Raw
+│   │   ├── RawExportPage.tsx ← BARU (v1.2.0/§27): overlay export raw rows → CSV (native save dialog); (v1.18.0) filter cluster (§45)
 │   │   ├── Sidebar.tsx      ← DIMODIFIKASI: native file dialog + (v1.1.0) peringatan KPI counter hilang + (v1.6.0) dropdown operator agg per auto-KPI
 │   │   └── States.tsx       ← Sama + ReadyState baru (appState="ready")
 │   ├── design/
@@ -376,6 +377,7 @@ Aturan:
 | `autoQuoteFormula(formula, cols)` | Convert formula AlaSQL → DuckDB, auto-quote nama kolom spesial |
 | `isSafeQuotedFormula(quoted)` | (v1.7.3) Validasi formula ter-quote: hanya `ALLOWED_FUNCS` + aritmetika; gagal → KPI jadi `NULL` (§29) |
 | `safeExportLevel(v)` / `safeAgg(v)` / `aggExpr(op, col)` | (v1.16.0) Enum level export + operator agregasi counter → SQL; fallback `entity`/`SUM`. Seperti `safeRollup`, **bukan** perluasan `ALLOWED_FUNCS` (§43) |
+| `safeNameList(v)` | (v1.18.0) Daftar nama cluster dari IPC: `null`/`undefined` → tanpa filter, non-array → `[]` (**fail closed** = cocok-nothing), entri non-string dibuang; nilai tetap lewat `sqlStr` (§45) |
 | `safeRollup(v)` / `rollupExpr(r, col)` | (v1.14.0) Enum roll-up cluster → `median`/`quantile_cont` atas alias internal `kN`; **bukan** perluasan `ALLOWED_FUNCS` (§41) |
 | `splitByRollup` / `memberCte` / `rollupSelectExprs` | (v1.14.0) Pisahkan KPI volume (tetap weighted) dari KPI distribusi; bangun CTE per-cell + select list lapis luar (§41) |
 | `quoteIdent(name)` | (v1.8.2) Quote identifier SQL (nama kolom/tabel) dengan menggandakan `"` di dalamnya — cegah injeksi via nama kolom header CSV; dipakai di `createTable` + `selectList` export (§31) |
@@ -403,7 +405,7 @@ Aturan:
 | `handleChartEntityTrend(event, req)` | (v1.17.0) IPC handler `kpi:chartEntityTrend` — hourly & daily/busy-hour, cap `TREND_MAX_SERIES` + `total` (§44) |
 | `handleChartTimeline(event, req)` | IPC handler `kpi:chartTimeline` — garis agregat per-jam; (v1.7.0) daily → 1 titik/hari (Normal/Busy Hour) (§28) |
 | `handleChartDayCompare(event, req)` | IPC handler `kpi:chartDayCompare` — reuse `aggregateHour` per hari, lipat ke sumbu 0–23 (§20) |
-| `handleExportRaw(event, req)` | IPC handler `kpi:exportRaw` — (v1.16.0) `level='cluster'` menggulung ke satu baris per cluster per jam, counter memakai operator KPI (`safeAgg`/`aggExpr`, §43); default: stream baris enriched (per jam) + `Cluster_1..N` + (v1.8.0) kolom KPI per formula (di depan counter, `GROUP BY ALL`, allowlist §29) + counter → CSV via `fs.createWriteStream` (chunk 2000 baris, emit `kpi:exportProgress`) (§27) |
+| `handleExportRaw(event, req)` | IPC handler `kpi:exportRaw` — (v1.18.0) `clusters` membatasi ke cell/eNodeB anggota cluster terpilih (keanggotaan = cluster **mana pun**; busy hour tetap network-wide, §45); (v1.16.0) `level='cluster'` menggulung ke satu baris per cluster per jam, counter memakai operator KPI (`safeAgg`/`aggExpr`, §43); default: stream baris enriched (per jam) + `Cluster_1..N` + (v1.8.0) kolom KPI per formula (di depan counter, `GROUP BY ALL`, allowlist §29) + counter → CSV via `fs.createWriteStream` (chunk 2000 baris, emit `kpi:exportProgress`) (§27) |
 | `registerDuckDBHandlers()` | Register semua `ipcMain.handle` (dipanggil dari `main.ts`) |
 
 ### Module State (persisten antar IPC call)
@@ -498,7 +500,7 @@ Methods:
 - `ipc.chartTimeline(params)` → `{ timelineData }`
 - `ipc.chartEntityTrend(params)` → `{ entityTrendData }` *(v1.17.0, §44)*
 - `ipc.chartDayCompare(params)` → `{ dayCompareData }`
-- `ipc.exportRaw(params, onProgress?)` → `ExportRawResult` *(v1.6.0, §27)*
+- `ipc.exportRaw(params, onProgress?)` → `ExportRawResult` *(v1.6.0, §27)* — (v1.18.0) payload dapat `clusters?` (§45)
 - `ipc.openFileDialog(kind)` → `{ canceled, filePaths }` — `kind: 'counter' | 'cellList' | 'formula'` *(v1.10.0, §33)*
 - `ipc.openSaveDialog(kind, suggestedName?)` → `{ canceled, filePath? }` — `kind: 'rawExport' | 'chartExport'` *(v1.10.0, §33)*
 - `ipc.readTextFile(filePath)` → `string`
@@ -607,6 +609,8 @@ Sebelum build, siapkan:
 
 | Versi | Tanggal | Perubahan |
 |-------|---------|-----------|
+| 1.18.1 | 2026-09-17 | **Fix kolom identitas ikut terbaca sebagai counter (§46):** `NON_COUNTER` hanya memuat sebagian ejaan header yang dibaca deteksi kunci, sehingga sebuah kolom bisa **dibaca sebagai identitas sekaligus disimpan sebagai counter**. Kasus yang tertangkap: file eNodeB ber-header `eNodeB ID` — dicari via `lower['enodeb id'] ?? lower['enodeb_id']`, tapi hanya `enodeb_id` yang dikecualikan — sehingga ID eNodeB **diwariskan** ke `cell_counters`, **dijumlahkan** di export level cluster (§43), muncul sebagai **auto-KPI** (§26), dan menambah kolom sampah di setiap export raw. Kelas bug yang sama ada di fallback 4G `resolveCell` (file cell tanpa kolom compound `Cell`: `Cell Name`, `Local Cell ID`, `eNodeB ID`, `eNodeB Function Name`, `Cell FDD TDD indication`, `cellid`, `enodebid`) dan pada **`Period (min)`** — ejaan ber-spasi di export PRS Huawei asli, sementara set hanya punya `period(min)`. Kini `NON_COUNTER` memuat **setiap** ejaan yang dibaca `findTimeKey`/`resolveCell`/`enrichEnodebFile`. Pencocokan tetap **nama persis**: counter yang sekadar memuat kata identitas tetap counter. Staging DDL, merge SQL, `counterColumns` dan `cell/enodebTableCounters` semuanya turunan `counterCols` hasil filter ini, jadi satu set ini cukup; kolom tetap menjadi kunci pewarisan. Dicek terhadap 180 header pada 3 export PRS asli: selain `Period (min)`, tak satu pun ikut terkecualikan. 9 integration test baru (`electron/identityColumns.itest.ts`; 68 lolos), 116 unit test lolos, typecheck renderer + electron bersih. |
+| 1.18.0 | 2026-09-17 | **Export Raw — filter cluster (§45):** halaman Export Raw dapat section **Clusters** — `All clusters` (perilaku lama) atau **`Selected clusters`** + checklist cluster (search, badge jumlah cell) yang membatasi export ke **cell/eNodeB anggota cluster terpilih saja**. Berlaku di ketiga level (Per Cell / Per eNodeB / Per Cluster) dan di mode busy hour. Keanggotaan = **cluster mana pun** yang dimiliki entitas, aturan yang sama dengan badge jumlah cell di Scope: cell `CL_X` + `CORE` ikut keluar saat `CORE` dipilih walau `CORE` hanya ada di kolom `Cluster 2` — filter di `entity_cluster` (cluster **pertama**) akan mengekspor nol baris untuknya. Cell multi-cluster memakai `EXISTS` atas `cell_clusters`, bukan JOIN, sehingga cell di dua cluster terpilih ditulis **sekali**; `enodeb_counters` hanya menyimpan cluster pertama, jadi eNodeB disaring lewat lookup keanggotaan penuh (`state.enodebClusterMap`) — baris eNodeB keluar tepat bila salah satu kolom `Cluster_N`-nya menampilkan cluster terpilih. **Busy hour sengaja tetap network-wide** (dihitung **sebelum** filter): file yang difilter = file tanpa filter dikurangi baris cluster lain, tak ada baris tersisa yang berubah jam atau nilai. Checklist diisi awal dari cluster yang dicentang di sidebar (scope cluster), tapi mode tetap `All clusters` sampai diganti — membuka halaman export tak boleh diam-diam mengubah isi export alur kerja yang sudah ada; section disembunyikan bila hanya ada 1 cluster. Pilih `Selected` tanpa satu cluster pun → error di UI, IPC tak dipanggil; nama file mendapat nama cluster (1 cluster) atau `_Nclusters`. `MultiSelect` dipindah dari `Sidebar.tsx` ke `src/components/MultiSelect.tsx` (+ prop `padded`) agar bisa dipakai ulang. **Keamanan:** daftar nama lewat `safeNameList` — absen ⇒ tanpa filter, non-array ⇒ `[]` ⇒ `1 = 0` (**fail closed**: filter yang rusak tak boleh melebar jadi export semua baris), entri non-string dibuang (bukan di-`String()`); setiap nama & id eNodeB lewat `sqlStr`; `ALLOWED_FUNCS` **tidak** ditambah. 17 integration test baru (`electron/clusterFilterExport.itest.ts`) + 5 unit test; dua mutation test (filter di cluster pertama saja → 5 test gagal; busy hour per-cluster → 1 test gagal). 116 unit test & 59 integration test lolos. |
 | 1.17.0 | 2026-09-10 | **Chart mode “Per Object” — 1 KPI, banyak objek (§44):** toggle chart mendapat mode ketiga di samping `Timeline` & `Day Compare`. Timeline meruntuhkan seluruh scope jadi **satu garis agregat**, yang menjawab “bagaimana jaringan” dan justru menyembunyikan “yang mana yang jelek” — satu cell yang anjlok hilang ke dalam rata-rata tetangganya. Mode baru menggambar **satu garis per objek**, dan objeknya ditentukan **scope**: `enodeb` → satu garis per **cell** di bawah eNodeB terpilih dengan legend `eNodeBID_CI` (`155034_53`); `cluster` → satu garis per cluster terpilih; `cell` → cell yang dicentang. Kunci majemuk dipakai karena **Local Cell ID tidak unik antar-site** — cell 1 di dua eNodeB harus jadi dua garis, bukan satu rata-rata. Query-nya **memisahkan kolom filter dari kolom grouping** (`buildTrendCtx`): scope eNodeB menyaring `entity_enodeb` tetapi mengelompokkan per cell — memakai satu kolom untuk kedua tugas (seperti `whereClause`) akan mencocokkan label cell dengan nama eNodeB dan mengembalikan kosong. Di scope eNodeB, sumbernya sengaja `cell_counters` walau file eNodeB dimuat: tabel eNodeB tak punya cell untuk dipecah, dan counter eNodeB tetap sampai lewat pewarisan saat parse. **Cap 20 garis** (`TREND_MAX_SERIES`), diterapkan **di SQL** lewat `IN (...)` hasil query label — tanpa itu scope cell tanpa seleksi mengirim 4626 × 662 nilai ke renderer; panel menulis “20 cells of 4626”, bukan memotong diam-diam. **`SERIES_PALETTE` 20 warna** (bukan `CHART_PALETTE` yang 10) karena di sini warna adalah **satu-satunya** pembeda garis; jumlahnya sama dengan cap sehingga tak mungkin ada dua garis sewarna, dan warna itu muncul di chip legend bersama namanya. **Tanpa framing Before/After di kedua tab** — pita periode butuh kanal warna yang sudah dipakai objek (alasan yang sama dengan §36 mode dual). Roll-up cluster (§41), busy hour & granularity daily (§28), chip cluster, Y-axis, kolom/resize, dan export CSV semuanya ikut. Tooltip diurutkan menurun + dibatasi 12 baris (“+N more”): 20 baris angka pada satu instan tak terbaca, dan yang dicari pembaca ada di ujung daftar. **Keamanan:** `scopeSel` tetap lewat `sqlStr`, label objek hasil query di-`sqlStr` juga saat dipakai membatasi query kedua, `scopeFilter` lewat `safeScope`; `ALLOWED_FUNCS` **tidak** ditambah. 14 integration test baru (`electron/entityTrend.itest.ts`) — termasuk negative control yang menuntut agregat site (40%) **tidak** muncul sebagai garis mana pun; 111 unit test & 42 integration test lolos. |
 | 1.16.0 | 2026-09-08 | **Export Raw level cluster (§43):** halaman Export Raw dapat pilihan **Level** — `Per Cell`/`Per eNodeB` (perilaku lama) atau **`Per Cluster`**, yang menggulung baris entity jadi **satu baris per cluster per jam**. Counter di-agregasi memakai **operator yang dipilih user di panel KPI** (§26: AVG/SUM/MAX/MIN per counter), jadi angka yang keluar sama dengan KPI yang sedang dilihat; counter tanpa operator KPI (mode Formula file) di-**SUM**, karena total adalah satu-satunya roll-up yang tetap bisa dihitung ulang di hilir — rasio dari SUM pembilang ÷ SUM penyebut masih rasio yang benar, dari rata-rata bukan. Kolom KPI (bila Formula file dimuat) memakai **ekspresi yang sama** seperti sebelumnya, hanya kini di atas grup sungguhan ⇒ nilai cluster ter-bobot (`SUM(a)/SUM(b)`), bukan rata-rata rasio per-cell (kekeliruan §39 satu tingkat di bawah). Kolom identitas per-entity dan blok posisional `Cluster_1..N` (§37) diganti `Date · Hour · Cluster · Cell_Count` — **`Cell_Count` wajib ada**: cluster-jam yang teragregasi dari 3 cell terbaca identik dengan yang dari 20 tanpa itu (argumen yang sama dengan badge `n` §41). Pengelompokan mengikuti jalur agregasi KPI, termasuk **JOIN multi-cluster** (cell milik 2 cluster ikut di keduanya) dan bucket **`outside cluster`** (§21) yang muncul sebagai barisnya sendiri. Busy hour (§27/§28) tetap orthogonal. **Keamanan:** operator datang per-counter dari renderer ⇒ divalidasi enum `safeAgg` (fallback SUM) dan hanya dipakai lewat `aggExpr`; kunci map hanya **dicari**, tak pernah membentuk SQL; `level` lewat `safeExportLevel`. `ALLOWED_FUNCS` **tidak** ditambah. 7 integration test baru (`electron/clusterLevelExport.itest.ts`) + 8 unit test; 111 unit test & 28 integration test lolos. |
 | 1.15.0 | 2026-09-08 | **Tab Trend — chart tanpa framing Before/After (§42):** header mendapat tab keempat **Trend** di antara `Chart` dan `Split`. Isinya permukaan chart yang **sama persis** — Timeline/Day Compare, Line/Bar/Area (§35), dual axis (§36), toggle Y-axis (§19), 1/2 kolom + resize kartu (§22), filter cluster, export CSV — hanya tanpa **anotasi Before/After**: pita periode + label `BEFORE`/`AFTER` hilang, pewarnaan gradient per-periode diganti satu warna datar (`chartA`), dan pill **Before/After/Δ** (juga `Δ₁`/`Δ₂` mode dual) tidak dirender. Untuk dipakai saat chart-nya dibaca sebagai deret waktu apa adanya — screenshot ke laporan, atau KPI yang tak sedang dikomparasi — di mana framing B/A justru mengklaim sesuatu yang tidak dimaksud. **Berbagi `chartPanels`/`chartMode`/`timelineRange` dengan tab Chart secara sengaja**: keduanya beda hanya pada apa yang dianotasi, jadi susunan panel yang dibangun di satu tab adalah yang diinginkan saat pindah ke satu lagi — dan tak ada query IPC tambahan (`timelineDataMap` yang sama dipakai ulang). Implementasi = satu prop `plain` yang mengalir `KPIChart → ChartPanel → TimelineChart`; **tab Chart tidak berubah sama sekali**. Day Compare identik di kedua tab (mode itu memang tak pernah punya pita maupun pill). Backend/IPC/store data tak tersentuh — hanya `ViewMode` yang bertambah satu nilai. |
@@ -863,7 +867,7 @@ dari kolom identitas yang ada — bukan per-baris:
 - **Invarian:** di semua sistem, kunci join Cell List tetap pasangan logis `enodeb_id + cell_id`,
   jadi seluruh pipeline hilir (cluster lookup `byCompound`, inheritance, agregasi, export) tak
   berubah. `NON_COUNTER` menambah `nrducell`/`gcell`/`lac`/`ci` agar kolom identitas itu tak
-  diperlakukan sebagai counter.
+  diperlakukan sebagai counter (aturan umumnya — setiap ejaan yang dibaca harus terdaftar — di §46).
 - **eNodeB-level counter file** (`enrichEnodebFile`) tetap berbasis `eNodeB ID`/`NE Name` (4G);
   multi-RAT berlaku untuk file **Cell**.
 
@@ -919,6 +923,9 @@ RawExportPage (pilih source cell/enodeb + day range)
   ← ExportRawResult { rowCount, columns, filePath }
 ```
 
+> **(v1.18.0)** Section **Clusters** membatasi export ke cell/eNodeB anggota cluster terpilih —
+> berlaku di semua level di bawah. Lihat **§45**.
+>
 > **(v1.16.0)** Section **Level** menambah opsi **Per Cluster** — satu baris per cluster per jam,
 > counter di-agregasi memakai operator yang dipilih di panel KPI. Lihat **§43**; kolom di bawah
 > ini adalah bentuk **Per Cell / Per eNodeB** (default, tak berubah).
@@ -1303,7 +1310,7 @@ ada yang berbunyi.
 
 `electron/security.ts` mengumpulkan **semua** primitif sanitasi main process — `sqlStr`,
 `quoteIdent`, `autoQuoteFormula`, `isSafeQuotedFormula`/`ALLOWED_FUNCS`, `finiteNum`/`safeWin`/
-`safeScope`, `csvEsc`, `safeCsvName`, `safeExportLevel`/`safeAgg`/`aggExpr`. Modul ini **wajib tetap murni** (tanpa import `electron`,
+`safeScope`, `csvEsc`, `safeCsvName`, `safeExportLevel`/`safeAgg`/`aggExpr`, `safeNameList`. Modul ini **wajib tetap murni** (tanpa import `electron`,
 tanpa I/O) supaya bisa diuji tanpa runtime Electron — dan itu pula yang membuat CI bisa menjaganya
 tanpa DuckDB.
 
@@ -2013,6 +2020,131 @@ milik skema, bukan dari input. `ALLOWED_FUNCS` **tidak** ditambah.
 > unik** yang cocok dengan chip legend, header `20 cells of 25 · 48 points`, tooltip terurut
 > menurun + “+8 more”, dan tab Chart mode Timeline **terbukti tak berubah** (pita B/A +
 > gradient utuh). Jalankan `npm run test:integration` (§34).
+
+---
+
+## 45. Export Raw — Filter Cluster (v1.18.0)
+
+**File:** `electron/security.ts` (`safeNameList`), `electron/duckdb-handler.ts` (`handleExportRaw`),
+`src/ipc/ipcClient.ts` (`ExportRawParams.clusters`), `electron/preload.ts`,
+`src/components/RawExportPage.tsx` (section **Clusters**), `src/components/MultiSelect.tsx`
+(**baru** — dipindah dari `Sidebar.tsx`), test: `electron/clusterFilterExport.itest.ts` +
+`electron/security.test.ts`.
+
+Export Raw (§27, §43) selalu menulis **seluruh** cell di rentang hari. Untuk analisis satu area,
+user harus membuang baris cluster lain sendiri di Excel — dan kolom `Cluster_1..N` yang posisional
+(§37) membuat filter spreadsheet itu mudah salah: cluster yang dicari bisa ada di kolom mana saja.
+
+### UI
+
+Section **Clusters** (hanya muncul bila ada > 1 cluster):
+
+| Mode | Isi export |
+|------|------------|
+| **All clusters** (default) | perilaku lama persis |
+| **Selected clusters** | hanya cell/eNodeB anggota cluster yang dicentang |
+
+- Checklist memakai `MultiSelect` yang sama dengan sidebar (search, All/None, badge jumlah cell),
+  **diisi awal** dari cluster yang dicentang di sidebar saat scope = cluster.
+- Mode tetap **All clusters** sampai user menggantinya. Membuka halaman export tak boleh diam-diam
+  mengubah isi file dari alur kerja yang sudah ada hanya karena sidebar kebetulan punya seleksi.
+- Ringkasan menampilkan jumlah **cell unik** di cluster terpilih (dari `cellClusterIndex`; cell di
+  dua cluster terpilih dihitung sekali — **bukan** jumlah badge).
+- `Selected clusters` tanpa satu cluster pun → error di UI dan IPC **tidak** dipanggil.
+- Nama file: `raw_data_cell_CL_X_…csv` (1 cluster) atau `raw_data_cell_3clusters_…csv`.
+
+### Aturan keanggotaan: cluster mana pun
+
+Entitas ikut bila **salah satu** cluster-nya dipilih — aturan yang sama dengan badge jumlah cell di
+Scope (`clusterCellCounts`). Cara SQL-nya berbeda per jalur, karena tabelnya menyimpan keanggotaan
+secara berbeda:
+
+| Level / sumber | Klausa | Kenapa |
+|----------------|--------|--------|
+| Per Cell, `hasMultiCluster` | `EXISTS (SELECT 1 FROM cell_clusters cc WHERE … AND cc.cluster IN (…))` | `cell_counters` hanya menyimpan cluster **pertama**; `EXISTS` (bukan JOIN) supaya cell di dua cluster terpilih ditulis **sekali** |
+| Per Cell, satu cluster/cell | `entity_cluster IN (…)` | cluster pertama = satu-satunya |
+| Per eNodeB | `enodeb_id IN (…)` dari `state.enodebClusterMap` | `enodeb_counters` juga hanya cluster pertama, dan eNodeB tak punya tabel keanggotaan; lookup yang sama mengisi kolom `Cluster_N`-nya, jadi baris keluar **tepat** bila salah satu kolom itu menampilkan cluster terpilih |
+| Per Cluster | `clusterCol IN (…)` (lewat JOIN bila multi-cluster) | baris **adalah** cluster; hanya baris cluster terpilih yang ditulis |
+
+Contoh yang dipatok test: cell `CL_X` + `CORE`, dengan `CORE` hanya di kolom `Cluster 2`. Memilih
+`CORE` mengekspornya; filter di `entity_cluster` akan mengekspor **nol** baris.
+
+Bucket `outside cluster` (§21) bisa dipilih seperti cluster lain.
+
+### Busy hour tetap network-wide
+
+Jam sibuk dihitung **sebelum** filter, atas seluruh sumber (sama seperti tabel KPI, §28). Akibatnya
+invarian yang dipegang fitur ini sederhana: **file yang difilter = file tanpa filter dikurangi baris
+cluster lain** — tak ada baris tersisa yang berganti jam atau nilai hanya karena tetangganya
+dibuang. Alternatif yang ditolak (jam puncak cluster terpilih) akan membuat baris cell yang sama
+keluar di jam berbeda tergantung cluster apa yang ikut dicentang.
+
+### Keamanan
+
+Nama cluster datang dari renderer ⇒ sink SQL. `safeNameList`:
+
+- `null`/`undefined` → `null` = **tanpa filter** (payload lama tetap berperilaku lama).
+- Non-array (string, object, angka) → `[]` → klausa `1 = 0`. **Fail closed**: filter yang rusak tak
+  boleh melebar jadi "export semua baris".
+- Entri non-string **dibuang**, bukan di-`String()` — `String(null)` akan mengarang cluster bernama
+  `"null"`, dan objek ber-`toString` akan menjalankan logika bentukan renderer di main process.
+- Setiap nama (dan setiap `enodeb_id` hasil lookup) tetap lewat `sqlStr`; nama cluster sah yang
+  mengandung `'` (mis. `KAB'X`) round-trip utuh. `ALLOWED_FUNCS` **tidak** ditambah.
+
+> **Verifikasi:** `electron/clusterFilterExport.itest.ts` (17 test, engine DuckDB asli lewat handler
+> IPC sungguhan, CSV dibaca balik). Asersi inti membandingkan file terfilter dengan file tanpa filter
+> yang disaring di JS pada `Cluster_1/2` — harus **identik baris-per-baris**. Ikut dipatok: kolom KPI (`GROUP BY ALL`) tetap bernilai sama, cluster di
+> kolom kedua, cell di dua cluster terpilih ditulis sekali, nama ber-`'`, bucket outside, filter
+> kosong/tak dikenal/malformed → 0 baris dengan header utuh, nama injeksi → 0 baris dan tabel masih
+> utuh sesudahnya, level Per Cluster (JOIN dan non-JOIN), eNodeB dengan keanggotaan penuh, dan busy
+> hour: baris `CL_Y` tetap di jam 2 milik jaringan walau puncak cluster itu jam 1. **Mutation test**:
+> memfilter cell & eNodeB di cluster pertama saja → 5 test gagal; menghitung busy hour atas cluster
+> terpilih → test busy hour gagal. UI dikemudikan di Vite dev server dengan store di-seed dan
+> `electronAPI` di-mock: checklist terisi dari sidebar, `3 cells in 2 clusters` untuk `CL_X`+`CORE`
+> (bukan 4), payload `clusters` terkirim, `All clusters` mengirim `undefined`, seleksi kosong
+> memunculkan error tanpa panggilan IPC, dan section hilang saat hanya 1 cluster. Console bersih.
+> Jalankan `npm run test:integration` (§34).
+
+---
+
+## 46. Kolom Identitas Tak Pernah Jadi Counter (v1.18.1)
+
+**File:** `electron/duckdb-handler.ts` (`NON_COUNTER`), test: `electron/identityColumns.itest.ts`.
+
+**Aturan:** setiap ejaan header yang dibaca deteksi kunci — `findTimeKey`, `detectSystem`/`resolveCell`,
+dan lookup `enbKey`/`neKey` di `enrichEnodebFile` — **wajib** terdaftar di `NON_COUNTER`. Filter
+`!NON_COUNTER.has(lc) && !META_FIELDS.has(lc)` adalah satu-satunya sumber `counterCols`; staging DDL
+(`stagingCols`), union/merge SQL (`buildCellMergeSql`/`buildEnodebMergeSql`), `state.counterColumns`
+dan `cellTableCounters`/`enodebTableCounters` semuanya turunannya. Ejaan yang dibaca tapi tak terdaftar
+menjadi identitas **dan** counter sekaligus: diwariskan ke `cell_counters`, dijumlahkan di export level
+cluster (§43), ditawarkan sebagai auto-KPI (§26), dan ditulis sebagai kolom di setiap export raw.
+
+| Jalur | Ejaan yang ditambahkan |
+|---|---|
+| File eNodeB (`enrichEnodebFile`) | `enodeb id`, `ne_name` |
+| Fallback 4G `resolveCell` (file cell tanpa kolom `Cell`) | `cell_name`, `cell name`, `local cell id`, `cellid`, `enodebid`, `enodeb_name`, `enodeb function name`, `cell_type`, `cell fdd tdd indication` |
+| Export PRS Huawei | `period (min)` (ber-spasi; set lama hanya punya `period(min)`) |
+
+`ne_name`/`cell_name`/`enodeb_name`/`cell_type` sebenarnya sudah tertutup lewat `META_FIELDS`, tapi
+tetap didaftarkan: `META_FIELDS` adalah kunci baris **output** yang dicadangkan, `NON_COUNTER` adalah
+ejaan header **input**, dan mengubah salah satunya tak boleh diam-diam membuka lubang ini lagi.
+
+**Counter sah tidak ikut terbuang:** pencocokan pada nama lengkap (lowercase), bukan substring —
+`eNodeB ID Changes` atau `L.Cell.Unavail.Dur.Sys` tetap counter. Dicek terhadap 180 header 3 export
+PRS asli (`docs/raw/`): selain `Period (min)`, tak ada yang cocok, dan `kpi_formulas.csv` tak merujuk
+satu pun ejaan baru.
+
+> **Menambah ejaan di deteksi kunci** (mis. `gNodeB ID` bila file level-node 5G kelak didukung) ⇒
+> tambahkan juga ke `NON_COUNTER` dan ke `identityColumns.itest.ts`.
+
+> **Verifikasi:** `electron/identityColumns.itest.ts` (9 test, engine DuckDB asli lewat handler IPC
+> `kpi:parse`/`kpi:exportRaw`). Fixture file eNodeB `Start Time,eNodeB ID,NE Name,x_enb`: `counterColumns`
+> persis `['att', 'x_enb']`, header export Per Cell / Per eNodeB / Per Cluster persis tanpa kolom
+> `eNodeB ID`, dan `x_enb` tetap terwariskan per jam ke cell (kunci pewarisan utuh). Ikut dipatok:
+> ejaan `eNodeB_ID`/`NE_Name`, kedua set ejaan fallback 4G (identitas tetap ter-resolve & cocok ke
+> Cell List), tata letak header PRS Huawei, dan counter sah yang memuat kata identitas. Tanpa fix,
+> 8 dari 9 test gagal (hanya kasus `eNodeB_ID`/`NE_Name` yang memang sudah tertutup).
+> Jalankan `npm run test:integration` (§34).
 
 ---
 
