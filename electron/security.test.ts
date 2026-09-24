@@ -7,6 +7,11 @@ import {
   finiteNum,
   safeWin,
   safeScope,
+  safeRollup,
+  rollupExpr,
+  safeExportLevel,
+  safeAgg,
+  aggExpr,
   csvEsc,
   safeCsvName,
 } from './security'
@@ -321,5 +326,122 @@ describe('safeCsvName', () => {
     expect(safeCsvName('...', 'fallback.csv')).toBe('fallback.csv')
     expect(safeCsvName(null, 'fallback.csv')).toBe('fallback.csv')
     expect(safeCsvName(undefined, 'fallback.csv')).toBe('fallback.csv')
+  })
+})
+
+
+/* ------------------------------------------------------------------ */
+/* safeRollup / rollupExpr — cluster roll-up enum → SQL (§41)          */
+/* ------------------------------------------------------------------ */
+
+describe('safeRollup', () => {
+  it('accepts the four known roll-ups', () => {
+    expect(safeRollup('weighted')).toBe('weighted')
+    expect(safeRollup('median')).toBe('median')
+    expect(safeRollup('p10')).toBe('p10')
+    expect(safeRollup('p90')).toBe('p90')
+  })
+
+  it('falls back to the weighted total for anything else', () => {
+    // Falling back to `weighted` — the pre-§41 behaviour — is the safe default:
+    // an unrecognised value can only make the app behave as it always did.
+    for (const bad of ['p50', 'MEDIAN', '', null, undefined, 0, {}, []]) {
+      expect(safeRollup(bad)).toBe('weighted')
+    }
+  })
+
+  it('does not let an IPC string choose the aggregate function', () => {
+    // The attack this closes: if the roll-up name reached SQL as text, a payload
+    // like this would be a second injection sink alongside the formula column.
+    // It is a lookup key, never a fragment — an unknown key is simply not one.
+    expect(safeRollup("median(x) FROM t; COPY (SELECT 1) TO 'pwn.csv'; --")).toBe('weighted')
+  })
+})
+
+describe('rollupExpr', () => {
+  it('emits the fixed statistic for each roll-up', () => {
+    expect(rollupExpr('median', 'k0')).toBe('median(k0)')
+    expect(rollupExpr('p10', 'k1')).toBe('quantile_cont(k1, 0.1)')
+    expect(rollupExpr('p90', 'k2')).toBe('quantile_cont(k2, 0.9)')
+  })
+
+  it('refuses to build an outer aggregate for the weighted roll-up', () => {
+    // "weighted" means there is no second level at all; silently emitting one
+    // would wrap an already-pooled value in a median over a single row.
+    expect(() => rollupExpr('weighted', 'k0')).toThrow()
+  })
+
+  it('does NOT widen the formula allowlist', () => {
+    // median/quantile_cont are generated here, on internal `kN` aliases only.
+    // A user formula naming them must still be rejected (§29), or the roll-up
+    // would have quietly opened a door the allowlist exists to keep shut.
+    expect(isSafeQuotedFormula('median("a")')).toBe(false)
+    expect(isSafeQuotedFormula('quantile_cont("a", 0.5)')).toBe(false)
+  })
+})
+
+
+/* ------------------------------------------------------------------ */
+/* safeExportLevel / safeAgg / aggExpr — cluster raw export (§43)      */
+/* ------------------------------------------------------------------ */
+
+describe('safeExportLevel', () => {
+  it('accepts the two known levels', () => {
+    expect(safeExportLevel('entity')).toBe('entity')
+    expect(safeExportLevel('cluster')).toBe('cluster')
+  })
+
+  it('falls back to the per-entity export for anything else', () => {
+    // `entity` is the pre-§43 shape, so an unrecognised value can only make the
+    // export behave the way it always did.
+    for (const bad of ['Cluster', 'cell', '', null, undefined, 0, {}, []]) {
+      expect(safeExportLevel(bad)).toBe('entity')
+    }
+  })
+})
+
+describe('safeAgg', () => {
+  it('accepts the four operators the KPI panel offers', () => {
+    expect(safeAgg('SUM')).toBe('SUM')
+    expect(safeAgg('AVG')).toBe('AVG')
+    expect(safeAgg('MAX')).toBe('MAX')
+    expect(safeAgg('MIN')).toBe('MIN')
+  })
+
+  it('falls back to SUM for anything else, case included', () => {
+    // Case-sensitive on purpose: the value is a lookup key, not something to be
+    // normalised into SQL. `sum` is simply not one of the four.
+    for (const bad of ['sum', 'COUNT', 'median', '', null, undefined, 0, {}, []]) {
+      expect(safeAgg(bad)).toBe('SUM')
+    }
+  })
+
+  it('does not let an IPC string choose the aggregate function', () => {
+    // The attack this closes: the operator arrives per counter from the renderer,
+    // so if it reached SQL as text it would be an injection sink one level below
+    // the formula column. It is a lookup key — an unknown key is simply not one.
+    expect(safeAgg("SUM(x) FROM t; COPY (SELECT 1) TO 'pwn.csv'; --")).toBe('SUM')
+    expect(safeAgg('read_text')).toBe('SUM')
+  })
+})
+
+describe('aggExpr', () => {
+  it('wraps an already-quoted identifier in the chosen operator', () => {
+    expect(aggExpr('AVG', quoteIdent('L.Traffic.DL (GB)'))).toBe('AVG("L.Traffic.DL (GB)")')
+    expect(aggExpr('SUM', '"avail_time"')).toBe('SUM("avail_time")')
+  })
+
+  it('re-validates its operator rather than trusting the caller', () => {
+    // Defence in depth: a future caller that forgets safeAgg still cannot emit
+    // an arbitrary function name here.
+    expect(aggExpr('COUNT' as never, '"x"')).toBe('SUM("x")')
+  })
+
+  it('does NOT widen the formula allowlist', () => {
+    // The operators are generated here from a validated enum. A user formula is
+    // still judged only by isSafeQuotedFormula (§29) — COUNT stays out of reach
+    // of this path, and the four that are allowed there remain allowed there.
+    expect(isSafeQuotedFormula('AVG("a")')).toBe(true)
+    expect(isSafeQuotedFormula('median("a")')).toBe(false)
   })
 })

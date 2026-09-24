@@ -107,13 +107,90 @@ const SAVE_DIALOG_TITLES = new Map<SaveKind, string>([
   ['chartExport', 'Export Chart CSV'],
 ])
 
+/* -- Last-used folder per picker --------------------------- */
+/**
+ * Where each picker opens. Counter CSVs usually sit several folders deep on a
+ * share; re-navigating there on every upload is the friction this removes.
+ *
+ * Deliberately main-process state. §33.7 moved dialog options here precisely
+ * because a renderer able to steer `defaultPath` can park a picker inside the
+ * user's .ssh folder and turn one careless OK into a readable private key.
+ * Every directory below is derived from a path the user already chose in a
+ * native dialog — the renderer never supplies one, and never sees these.
+ *
+ * Persisted to a small JSON in `userData` so the folder survives a restart: the
+ * "first run" exception is the first launch ever, not every launch. A UI
+ * convenience only — it stores directory paths, never counter or config data,
+ * so §2 still holds (DuckDB stays `:memory:`, config CSVs re-read per session).
+ */
+type DirMemory = Partial<Record<OpenKind | 'last', string>>
+/** The only keys ever read out of the file — no arbitrary key reaches the object. */
+const DIR_KEYS: (OpenKind | 'last')[] = ['counter', 'cellList', 'formula', 'last']
+
+const dirMemoryFile = () => path.join(app.getPath('userData'), 'dialog-dirs.json')
+let dirMemory: DirMemory | null = null
+
+/** Read the remembered folders once per run (lazily: `userData` needs a ready app). */
+function loadDirMemory(): DirMemory {
+  if (dirMemory) return dirMemory
+  const mem: DirMemory = {}
+  dirMemory = mem
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(dirMemoryFile(), 'utf-8'))
+    if (raw && typeof raw === 'object') {
+      for (const k of DIR_KEYS) {
+        const v = (raw as Record<string, unknown>)[k]
+        if (typeof v === 'string' && v) mem[k] = v
+      }
+    }
+  } catch {
+    /* First run, or the file is missing/corrupt — start from the OS default. */
+  }
+  return mem
+}
+
+/** Only offer a remembered folder that is still there: shares get unmounted. */
+function usableDir(dir: string | undefined): string | undefined {
+  if (!dir) return undefined
+  try {
+    return fs.statSync(dir).isDirectory() ? dir : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Record the folder a pick came from, for this role and as the global fallback. */
+function rememberDir(kind: OpenKind, filePath: string): void {
+  const dir = path.dirname(path.resolve(filePath))
+  const mem = loadDirMemory()
+  if (mem[kind] === dir && mem.last === dir) return
+  mem[kind] = dir
+  mem.last = dir
+  try {
+    fs.writeFileSync(dirMemoryFile(), JSON.stringify(mem), 'utf-8')
+  } catch {
+    /* Best effort: a read-only profile must not break file picking. */
+  }
+}
+
 // IPC: native file picker. Chosen paths are authorised so they can later be read
 // back via kpi:readTextFile (config CSVs) or parsed by DuckDB.
 ipcMain.handle('kpi:openFileDialog', async (_event, kind: OpenKind) => {
   const spec = OPEN_DIALOGS.get(kind)
+  // Unknown or inherited keys never get past this Map lookup, so `kind` is one
+  // of the three real roles by the time it indexes the folder memory below.
   if (!spec) throw new Error(`Unknown file dialog kind: ${String(kind)}`)
-  const result = await dialog.showOpenDialog(spec)
-  if (!result.canceled) result.filePaths.forEach(authorizePath)
+  const mem = loadDirMemory()
+  // This role's own last folder first, then wherever the user last picked
+  // anything — so a first-ever Cell List pick still lands next to the counter
+  // CSVs rather than in Documents. With neither (first run), Electron falls
+  // back to the OS default.
+  const defaultPath = usableDir(mem[kind]) ?? usableDir(mem.last)
+  const result = await dialog.showOpenDialog(defaultPath ? { ...spec, defaultPath } : spec)
+  if (!result.canceled) {
+    result.filePaths.forEach(authorizePath)
+    if (result.filePaths[0]) rememberDir(kind, result.filePaths[0])
+  }
   return result
 })
 

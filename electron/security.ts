@@ -150,6 +150,83 @@ export function safeScope(s: unknown): ScopeFilter {
   return SCOPE_VALUES.has(s as ScopeFilter) ? (s as ScopeFilter) : 'all'
 }
 
+/**
+ * How a cluster row summarises the cells beneath it (CLAUDE.md §41).
+ * `weighted` is the historical behaviour — one `SUM(a)/SUM(b)` pooled over every
+ * cell-hour in the cluster. The other three compute the KPI per cell first and
+ * then take a distribution statistic across those cells.
+ */
+export type ClusterRollup = 'weighted' | 'median' | 'p10' | 'p90'
+
+/**
+ * SQL for the OUTER half of a distribution roll-up, keyed by the validated enum.
+ *
+ * This is a fixed table on purpose: `median`/`quantile_cont` must never be
+ * reachable from a user-supplied string. The KPI formula from the CSV stays in
+ * the INNER half, where it still passes `autoQuoteFormula` + `isSafeQuotedFormula`
+ * exactly as before — so this feature does NOT widen `ALLOWED_FUNCS`.
+ */
+const ROLLUP_SQL: Record<Exclude<ClusterRollup, 'weighted'>, (col: string) => string> = {
+  median: (col) => `median(${col})`,
+  p10: (col) => `quantile_cont(${col}, 0.1)`,
+  p90: (col) => `quantile_cont(${col}, 0.9)`,
+}
+
+/** Constrain an IPC-supplied roll-up to the known enum (selects SQL below). */
+export function safeRollup(v: unknown): ClusterRollup {
+  return v === 'median' || v === 'p10' || v === 'p90' ? v : 'weighted'
+}
+
+/**
+ * Wrap an already-computed per-cell column in the roll-up's statistic.
+ * `col` is always an internal alias (`k0`, `k1`, …), never user input.
+ */
+export function rollupExpr(rollup: ClusterRollup, col: string): string {
+  if (rollup === 'weighted') throw new Error('rollupExpr: "weighted" has no outer aggregate')
+  return ROLLUP_SQL[rollup](col)
+}
+
+/**
+ * How raw rows are rolled up on export (CLAUDE.md §43). `entity` is the historical
+ * behaviour — one row per cell (or eNodeB) per hour; `cluster` groups those rows
+ * into one row per cluster per hour.
+ */
+export type ExportLevel = 'entity' | 'cluster'
+
+/** Constrain an IPC-supplied export level to the known enum (picks the SQL shape). */
+export function safeExportLevel(v: unknown): ExportLevel {
+  return v === 'cluster' ? 'cluster' : 'entity'
+}
+
+/** Aggregation operator for one counter column — mirrors `AggOp` in the renderer. */
+export type AggOp = 'SUM' | 'AVG' | 'MAX' | 'MIN'
+
+const AGG_VALUES = new Set<AggOp>(['SUM', 'AVG', 'MAX', 'MIN'])
+
+/**
+ * Constrain an IPC-supplied aggregation operator to the known enum.
+ *
+ * Same rule as `safeRollup`: the operator names an SQL function, so it is chosen
+ * from a fixed set here and never interpolated from renderer input — widening
+ * this set is widening what the export can execute.
+ *
+ * SUM is the fallback because a raw counter is an amount, and totals are the only
+ * roll-up that stays arithmetically recomposable downstream: a ratio rebuilt from
+ * summed numerator and denominator is the real ratio, one rebuilt from averaged
+ * ones is not.
+ */
+export function safeAgg(v: unknown): AggOp {
+  return AGG_VALUES.has(v as AggOp) ? (v as AggOp) : 'SUM'
+}
+
+/**
+ * Aggregate one column with a validated operator. `col` must already be a quoted
+ * identifier (`quoteIdent`) or an internal alias — never a raw name from a CSV.
+ */
+export function aggExpr(op: AggOp, col: string): string {
+  return `${safeAgg(op)}(${col})`
+}
+
 /* ------------------------------------------------------------------ */
 /* Output escaping / file naming                                       */
 /* ------------------------------------------------------------------ */

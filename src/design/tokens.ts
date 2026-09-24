@@ -77,6 +77,37 @@ export const CHART_PALETTE = [
   "#14B8A6",
 ];
 
+/**
+ * Palette for the per-object trend (§44), where every line is a different cell /
+ * eNodeB / cluster and colour is the ONLY thing telling them apart. It is 20
+ * long on purpose — the same number as the engine's series cap — so no two lines
+ * in one panel can ever share a colour, which `CHART_PALETTE`'s ten would not
+ * guarantee. Ordered so neighbouring entries sit in different hue families,
+ * because consecutive series are usually sibling cells on one site.
+ */
+export const SERIES_PALETTE = [
+  "#3B82F6", // blue
+  "#F59E0B", // amber
+  "#10B981", // emerald
+  "#8B5CF6", // violet
+  "#EF4444", // red
+  "#06B6D4", // cyan
+  "#84CC16", // lime
+  "#EC4899", // pink
+  "#A855F7", // purple
+  "#F97316", // orange
+  "#14B8A6", // teal
+  "#EAB308", // yellow
+  "#6366F1", // indigo
+  "#22C55E", // green
+  "#F43F5E", // rose
+  "#0EA5E9", // sky
+  "#D946EF", // fuchsia
+  "#B45309", // brown
+  "#64748B", // slate
+  "#FB7185", // light rose
+];
+
 /** Resolve a CSS variable (e.g. "--c-chartA") to its current hex value. */
 export function resolveVar(name: string): string {
   if (typeof window === "undefined") return "#888";

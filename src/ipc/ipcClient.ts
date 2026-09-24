@@ -6,13 +6,17 @@ import type {
   ScopeFilter,
   TableRow,
   TimelineDataMap,
+  EntityTrendDataMap,
   DayCompareDataMap,
   ParsedFileMeta,
   TimeWindow,
   Granularity,
   DailyMode,
+  ClusterRollup,
   FileDialogKind,
   SaveDialogKind,
+  ExportLevel,
+  AggOp,
 } from '@/types'
 
 type ProgressFn = (progress: number, label: string) => void
@@ -49,6 +53,8 @@ export interface QueryParams {
   granularity?: Granularity
   dailyMode?: DailyMode
   busyHourKpi?: KpiFormula | null
+  /** Cluster roll-up (§41); only takes effect at scopeFilter='cluster'. */
+  clusterRollup?: ClusterRollup
 }
 
 export interface QueryResult {
@@ -70,6 +76,14 @@ export interface ExportRawParams {
   busyHourKpi?: KpiFormula | null
   /** KPI formulas (Formula file loaded) → one column per KPI ahead of counters. */
   kpis?: KpiFormula[]
+  /** Roll-up level (§43): one row per entity per hour, or per cluster per hour. */
+  level?: ExportLevel
+  /**
+   * Counter → aggregation operator for the cluster roll-up, mirroring the
+   * operator each auto-KPI uses in the sidebar (§26). Only read at
+   * `level === 'cluster'`; anything missing falls back to SUM.
+   */
+  counterAgg?: Record<string, AggOp>
 }
 
 export interface ExportRawResult {
@@ -121,6 +135,12 @@ class IpcClient {
     cluster: string
     before: TimeWindow
     after: TimeWindow
+    // Busy-hour mode must narrow this re-aggregation the same way the table is.
+    granularity?: Granularity
+    dailyMode?: DailyMode
+    busyHourKpi?: KpiFormula | null
+    // …and so must the cluster roll-up, for the same reason (§39/§41).
+    clusterRollup?: ClusterRollup
   }): Promise<{ overlaySeries: OverlaySeriesMap }> {
     const res = await window.electronAPI.chartOverlay({ requestId: crypto.randomUUID(), ...params })
     return res as { overlaySeries: OverlaySeriesMap }
@@ -135,9 +155,31 @@ class IpcClient {
     granularity?: Granularity
     dailyMode?: DailyMode
     busyHourKpi?: KpiFormula | null
+    clusterRollup?: ClusterRollup
   }): Promise<{ timelineData: TimelineDataMap }> {
     const res = await window.electronAPI.chartTimeline({ requestId: crypto.randomUUID(), ...params })
     return res as { timelineData: TimelineDataMap }
+  }
+
+  /**
+   * Per-object trend (§44): the same range and filters as `chartTimeline`, but
+   * returned as one series per cell / eNodeB / cluster instead of a single
+   * aggregate line. The main process decides which of those an object is, from
+   * the scope — and caps how many it returns.
+   */
+  async chartEntityTrend(params: {
+    kpis: KpiFormula[]
+    scopeFilter: ScopeFilter
+    scopeSel: string[]
+    cluster: string
+    range: TimeWindow
+    granularity?: Granularity
+    dailyMode?: DailyMode
+    busyHourKpi?: KpiFormula | null
+    clusterRollup?: ClusterRollup
+  }): Promise<{ entityTrendData: EntityTrendDataMap }> {
+    const res = await window.electronAPI.chartEntityTrend({ requestId: crypto.randomUUID(), ...params })
+    return res as { entityTrendData: EntityTrendDataMap }
   }
 
   async chartDayCompare(params: {
@@ -146,6 +188,7 @@ class IpcClient {
     scopeSel: string[]
     cluster: string
     days: { startTs: number; endTs: number; label: string }[]
+    clusterRollup?: ClusterRollup
   }): Promise<{ dayCompareData: DayCompareDataMap }> {
     const res = await window.electronAPI.chartDayCompare({ requestId: crypto.randomUUID(), ...params })
     return res as { dayCompareData: DayCompareDataMap }

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { T } from "@/design/tokens";
 import { useAppStore } from "@/store/useAppStore";
 import { getIpcClient } from "@/ipc/ipcClient";
+import type { AggOp, ExportLevel } from "@/types";
 
 const { c, f, sz, sp, r, sh } = T;
 
@@ -28,6 +29,42 @@ interface ExportDone {
   filePath: string;
 }
 
+/** Segmented button row — shared by the Data Source and Level selectors. */
+function Segmented<V extends string>({
+  value,
+  options,
+  onChange,
+}: {
+  value: V;
+  options: readonly (readonly [V, string, string?])[];
+  onChange: (v: V) => void;
+}) {
+  return (
+    <div style={{ display: "flex", border: `1px solid ${c.border}`, borderRadius: r.lg, overflow: "hidden", background: c.surface2, width: "fit-content" }}>
+      {options.map(([id, lbl, tip]) => (
+        <button
+          key={id}
+          onClick={() => onChange(id)}
+          title={tip}
+          style={{
+            padding: "6px 18px",
+            border: "none",
+            background: value === id ? c.surface : "transparent",
+            color: value === id ? c.text : c.textMuted,
+            fontFamily: f.sans,
+            fontSize: sz.sm,
+            fontWeight: value === id ? 600 : 400,
+            cursor: "pointer",
+            boxShadow: value === id ? sh.sm : "none",
+          }}
+        >
+          {lbl}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /**
  * Full-screen overlay page to export enriched raw counter rows (one row per
  * cell/eNodeB per hour, with every joined counter column) to CSV, scoped to a
@@ -42,6 +79,31 @@ export function RawExportPage() {
   const bothSources = hasCell && hasEnodeb;
 
   const [source, setSource] = useState<"cell" | "enodeb">(hasCell ? "cell" : "enodeb");
+
+  // Roll-up level (§43). `entity` = the historical one-row-per-cell/eNodeB export;
+  // `cluster` groups those into one row per cluster per hour.
+  const [level, setLevel] = useState<ExportLevel>("entity");
+  const byCluster = level === "cluster";
+
+  // Counter → operator, harvested from the auto-KPIs (§26) so a cluster row
+  // carries the same number the KPI panel is set to show. A Formula file leaves
+  // this empty (its KPIs are expressions, not per-counter operators), and every
+  // counter then totals — see `safeAgg` for why SUM is the right fallback.
+  const counterAgg = useMemo(() => {
+    const m: Record<string, AggOp> = {};
+    for (const f of s.formulas) if (f.auto && f.counter && f.agg) m[f.counter] = f.agg;
+    return m;
+  }, [s.formulas]);
+
+  /** Operator → how many counters use it, for the "Exported columns" summary. */
+  const aggBreakdown = useMemo(() => {
+    const tally = new Map<AggOp, number>();
+    for (const col of s.counterColumns) {
+      const op = counterAgg[col] ?? "SUM";
+      tally.set(op, (tally.get(op) ?? 0) + 1);
+    }
+    return [...tally.entries()].sort((a, b) => b[1] - a[1]);
+  }, [s.counterColumns, counterAgg]);
 
   // Busy-hour export is offered only while the app is in Daily → Busy Hour mode.
   // The reference KPI mirrors the sidebar selection (busyRefOf in the store).
@@ -98,7 +160,7 @@ export function RawExportPage() {
     }
 
     const ipc = getIpcClient();
-    const suffix = source === "cell" ? "cell" : "enodeb";
+    const suffix = byCluster ? "cluster" : source === "cell" ? "cell" : "enodeb";
     const busySuffix = useBusy ? "_busyhour" : "";
     const save = await ipc.openSaveDialog(
       "rawExport",
@@ -119,6 +181,8 @@ export function RawExportPage() {
           busyHour: useBusy,
           busyHourKpi: useBusy ? busyRef : null,
           kpis: formulaKpis.length ? formulaKpis : undefined,
+          level,
+          counterAgg: byCluster ? counterAgg : undefined,
         },
         (p, written) => {
           setProgress(p);
@@ -179,7 +243,8 @@ export function RawExportPage() {
           <div>
             <div style={{ fontSize: sz.lg, fontWeight: 600, color: c.text }}>Export Raw Data</div>
             <div style={{ fontSize: sz.sm, color: c.textMuted }}>
-              {useBusy ? "Raw rows (busy hour/day)" : "Raw rows (hourly)"} + all joined counter/KPI columns → CSV
+              {byCluster ? "Per-cluster rows" : "Raw rows"} {useBusy ? "(busy hour/day)" : "(hourly)"} + all
+              joined counter/KPI columns → CSV
             </div>
           </div>
           <button
@@ -203,29 +268,47 @@ export function RawExportPage() {
               {bothSources && (
                 <div>
                   <label style={label}>Data Source</label>
-                  <div style={{ display: "flex", border: `1px solid ${c.border}`, borderRadius: r.lg, overflow: "hidden", background: c.surface2, width: "fit-content" }}>
-                    {([["cell", "Cell"], ["enodeb", "eNodeB"]] as const).map(([id, lbl]) => (
-                      <button
-                        key={id}
-                        onClick={() => setSource(id)}
-                        style={{
-                          padding: "6px 18px",
-                          border: "none",
-                          background: source === id ? c.surface : "transparent",
-                          color: source === id ? c.text : c.textMuted,
-                          fontFamily: f.sans,
-                          fontSize: sz.sm,
-                          fontWeight: source === id ? 600 : 400,
-                          cursor: "pointer",
-                          boxShadow: source === id ? sh.sm : "none",
-                        }}
-                      >
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
+                  <Segmented
+                    value={source}
+                    onChange={setSource}
+                    options={[
+                      ["cell", "Cell", "Rows from the cell counter files"],
+                      ["enodeb", "eNodeB", "Rows from the eNodeB counter files"],
+                    ] as const}
+                  />
                 </div>
               )}
+
+              {/* Roll-up level (§43) */}
+              <div>
+                <label style={label}>Level</label>
+                <Segmented
+                  value={level}
+                  onChange={setLevel}
+                  options={[
+                    [
+                      "entity",
+                      source === "cell" ? "Per Cell" : "Per eNodeB",
+                      `One row per ${source === "cell" ? "cell" : "eNodeB"} per hour`,
+                    ],
+                    ["cluster", "Per Cluster", "One row per cluster per hour, counters aggregated"],
+                  ] as const}
+                />
+                {byCluster && (
+                  <div style={{ fontSize: sz.xs, color: c.textMuted, lineHeight: 1.6, marginTop: sp.sm }}>
+                    Each counter is aggregated with the operator its KPI uses in the sidebar
+                    {aggBreakdown.length > 0 && (
+                      <>
+                        {" — "}
+                        <span style={{ fontFamily: f.mono, color: c.textSub }}>
+                          {aggBreakdown.map(([op, n]) => `${op} ×${n}`).join(" · ")}
+                        </span>
+                      </>
+                    )}
+                    . Counters without a KPI operator are summed.
+                  </div>
+                )}
+              </div>
 
               {/* Day range */}
               <div>
@@ -261,7 +344,7 @@ export function RawExportPage() {
                     />
                     <span style={{ fontSize: sz.sm, color: c.textSub, lineHeight: 1.5 }}>
                       <strong style={{ color: c.text }}>Busy hour only</strong> — one row per{" "}
-                      {source === "cell" ? "cell" : "eNodeB"} per day, at the day's peak hour
+                      {byCluster ? "cluster" : source === "cell" ? "cell" : "eNodeB"} per day, at the day's peak hour
                       {busyRef ? (
                         <>
                           {" "}of{" "}
@@ -283,16 +366,30 @@ export function RawExportPage() {
                 </div>
                 <div style={{ fontSize: sz.sm, color: c.textSub, lineHeight: 1.7 }}>
                   <span style={{ fontFamily: f.mono, color: c.text }}>
-                    Datetime · Hour · {source === "cell" ? "CellName · eNodeB_ID · CI" : "eNodeB_ID · NE_Name"} · Cluster_1…5
+                    {byCluster
+                      ? `Date · Hour · Cluster · ${source === "cell" ? "Cell_Count" : "eNodeB_Count"}`
+                      : `Date · Hour · ${source === "cell" ? "CellName · eNodeB_ID · NE_Name · CI" : "eNodeB_ID · NE_Name"} · Cluster_1…5`}
                   </span>
                   {formulaKpis.length > 0 && (
                     <>
                       <br />+ <strong style={{ color: c.text }}>{formulaKpis.length}</strong> KPI columns (from
                       the Formula file, ahead of the counters)
+                      {byCluster && " — each formula evaluated over the cluster's cells for that hour"}
                     </>
                   )}
                   <br />+ <strong style={{ color: c.text }}>{counterCount}</strong> counter columns
                   {source === "cell" && s.enodebFiles.length > 0 && " (including inherited eNodeB counters)"}
+                  {byCluster && (
+                    <>
+                      <br />
+                      <span style={{ color: c.textMuted }}>
+                        One row per cluster per hour.{" "}
+                        <strong style={{ color: c.text }}>{s.availClusters.length || "—"}</strong> clusters in the
+                        parsed data; a cell outside every cluster lands in{" "}
+                        <span style={{ fontFamily: f.mono }}>outside cluster</span>.
+                      </span>
+                    </>
+                  )}
                   {useBusy && (
                     <>
                       <br />

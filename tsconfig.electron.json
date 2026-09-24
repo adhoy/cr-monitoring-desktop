@@ -10,5 +10,7 @@
     "esModuleInterop": true,
     "noEmit": true
   },
-  "include": ["electron"]
+  "include": ["electron"],
+  "_comment": "*.itest.ts drives the main process from the renderer's side (it imports src/ parsers so the IPC payload under test is the real one), which puts files outside this project's rootDir. Neither tsc project covers it; it is exercised by `npm run test:integration`.",
+  "exclude": ["electron/**/*.itest.ts"]
 }
