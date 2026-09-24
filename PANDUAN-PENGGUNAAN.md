@@ -1,7 +1,7 @@
 # Panduan Penggunaan — KPI Monitor (Desktop)
 
 **Aplikasi:** KPI Hourly Monitoring (Electron + DuckDB)
-**Versi:** 1.17.0
+**Versi:** 1.18.0
 **Kontak support:** [adhy.permana05@gmail.com](mailto:adhy.permana05@gmail.com)
 
 Dokumen ini adalah **panduan penggunaan untuk end-user / analis jaringan**. Fokusnya cara
@@ -86,7 +86,7 @@ sehingga agregasi jutaan baris bisa selesai dalam hitungan ratusan milidetik.
 ## 3. Menjalankan Aplikasi
 
 ### Opsi A — Aplikasi terinstal (end-user)
-Buka **KPI Monitor** dari Start Menu / shortcut desktop (hasil installer `KPI Monitor Setup 1.17.0.exe`).
+Buka **KPI Monitor** dari Start Menu / shortcut desktop (hasil installer `KPI Monitor Setup 1.18.0.exe`).
 
 > Installer memasang aplikasi ke **Program Files** (per-machine), jadi Windows akan meminta
 > konfirmasi admin sekali saat instalasi. Ini disengaja — lihat `SECURITY.md`.
@@ -570,7 +570,7 @@ Tombol **Export Raw Data** di header (muncul setelah Generate) mengekspor **bari
 di-enrich** (timestamp ter-parse, cell ter-resolve, kolom cluster terisi) ke file CSV. Berguna untuk
 verifikasi data atau pemrosesan lanjutan di Excel/tool lain.
 
-Halaman export punya empat pilihan:
+Halaman export punya lima pilihan:
 
 ### Data Source
 `Cell` atau `eNodeB` — hanya bisa dipilih bila **kedua** jenis file counter dimuat; selain itu
@@ -596,6 +596,26 @@ mem-pivot sendiri di Excel. Dua hal penting:
 > Cell yang terdaftar di **dua** cluster ikut dihitung di **kedua** barisnya, dan bucket
 > **`outside cluster`** muncul sebagai barisnya sendiri — sama persis dengan cara tabel KPI
 > mengelompokkan.
+
+### Clusters — export hanya cluster tertentu
+Muncul bila data punya lebih dari satu cluster.
+
+| Pilihan | Isi file |
+|---------|----------|
+| **All clusters** (default) | semua cell/eNodeB |
+| **Selected clusters** | **hanya** cell/eNodeB yang menjadi anggota cluster yang Anda centang |
+
+- Daftar cluster (dengan kotak pencarian dan jumlah cell per cluster) **sudah terisi** dengan cluster
+  yang Anda centang di sidebar (Scope → Cluster), tapi export tetap **All clusters** sampai Anda
+  memilih `Selected clusters`.
+- Sebuah cell ikut bila **salah satu** cluster-nya dicentang — termasuk cluster yang di Cell List
+  Anda letakkan di kolom `Cluster 2..5`. Cell yang anggota dua cluster tercentang ditulis **sekali**,
+  lengkap dengan semua kolom `Cluster_1..N`-nya. Di bawah daftar tertulis berapa cell yang akan ikut.
+- Bucket **`outside cluster`** bisa dicentang seperti cluster lain.
+- Berlaku untuk semua **Level**: di **Per Cluster**, hanya baris cluster yang dicentang yang ditulis.
+- Dengan **Busy hour only**, jam sibuk tetap **jam sibuk jaringan** — baris yang keluar sama persis
+  dengan file tanpa filter, hanya tanpa cluster lain.
+- Nama file mendapat nama cluster (`raw_data_cell_CL_X_…csv`) atau jumlahnya (`…_3clusters_…`).
 
 ### Day Range
 Rentang hari yang diekspor.

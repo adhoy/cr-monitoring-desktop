@@ -29,9 +29,9 @@ DuckDB sudah ikut terkompilasi di dalam installer, jadi **tidak perlu** Node, Vi
 1. Di PC developer, build installer-nya:
    ```bash
    npm run build:win
-   # Output: release/KPI Monitor Setup 1.17.0.exe  (NSIS installer)
+   # Output: release/KPI Monitor Setup 1.18.0.exe  (NSIS installer)
    ```
-2. Salin file `release/KPI Monitor Setup 1.17.0.exe` ke PC tujuan (USB / share / download).
+2. Salin file `release/KPI Monitor Setup 1.18.0.exe` ke PC tujuan (USB / share / download).
 3. Jalankan installer → ikuti wizard → aplikasi terpasang & bisa dibuka dari Start Menu.
 
 > File CSV (Cell, eNodeB, Cell List, Formula KPI) dipilih pengguna lewat dialog di aplikasi —
@@ -98,7 +98,7 @@ npm run dev
 
 ### Membuat installer di PC ini (opsional)
 ```bash
-npm run build:win        # → release/KPI Monitor Setup 1.17.0.exe
+npm run build:win        # → release/KPI Monitor Setup 1.18.0.exe
 ```
 Sebelum build, sediakan ikon (lihat `CLAUDE.md` §15): `public/icon.ico` (wajib untuk Windows).
 
@@ -108,7 +108,7 @@ Sebelum build, sediakan ikon (lihat `CLAUDE.md` §15): `public/icon.ico` (wajib 
 
 | Item | Versi |
 |------|-------|
-| Aplikasi | **1.17.0** |
+| Aplikasi | **1.18.0** |
 | OS | Windows 11 x64 |
 | Node.js | v24.19.0 (x64) |
 | Electron | **43.2.0** (Node ABI 148) |

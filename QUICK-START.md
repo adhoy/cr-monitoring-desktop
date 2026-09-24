@@ -58,6 +58,7 @@ optimasi. Alurnya **dua fase**: **Generate** (siapkan data) → **Calculate** (h
 - **Export Raw Data** (header) — ekspor baris ter-enrich ke CSV. Pilih **Level**: `Per Cell` /
   `Per eNodeB` (baris per entitas per jam) atau **`Per Cluster`** (satu baris per cluster per jam,
   counter digulung memakai operator yang Anda pilih di panel KPI, plus kolom `Cell_Count`).
+  Section **Clusters** → `Selected clusters` untuk mengekspor **hanya cell dalam cluster yang dipilih**.
 
 ![Tampilan Table](docs/img/07-table.png)
 

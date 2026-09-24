@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { T } from "@/design/tokens";
 import { useAppStore } from "@/store/useAppStore";
 import { getIpcClient } from "@/ipc/ipcClient";
+import { MultiSelect } from "./MultiSelect";
 import type { AggOp, ExportLevel } from "@/types";
 
 const { c, f, sz, sp, r, sh } = T;
@@ -141,6 +142,26 @@ export function RawExportPage() {
 
   const counterCount = s.counterColumns.length;
 
+  // Cluster filter (§45). Offered only when there is more than one cluster to
+  // choose between. The checklist starts from the clusters picked in the sidebar
+  // (cluster scope), but the export stays "All clusters" until switched: opening
+  // this page must not quietly change what an existing workflow exports.
+  const canFilterClusters = s.availClusters.length > 1;
+  const [clusterMode, setClusterMode] = useState<"all" | "selected">("all");
+  const [pickedClusters, setPickedClusters] = useState<string[]>(() =>
+    s.scopeFilter === "cluster" ? s.selClusters.filter((cl) => s.availClusters.includes(cl)) : []
+  );
+  const filterClusters = canFilterClusters && clusterMode === "selected";
+
+  /** Distinct cells in the picked clusters — a cell in two of them counts once. */
+  const pickedCellCount = useMemo(() => {
+    if (!filterClusters || source !== "cell") return null;
+    const want = new Set(pickedClusters);
+    let n = 0;
+    for (const cls of Object.values(s.cellClusterIndex)) if (cls.some((cl) => want.has(cl))) n++;
+    return n;
+  }, [filterClusters, source, pickedClusters, s.cellClusterIndex]);
+
   const handleExport = async () => {
     setErr(null);
     setDone(null);
@@ -158,13 +179,22 @@ export function RawExportPage() {
       setErr("End day must be the same as or after the start day.");
       return;
     }
+    if (filterClusters && pickedClusters.length === 0) {
+      setErr("Pick at least one cluster, or switch back to All clusters.");
+      return;
+    }
 
     const ipc = getIpcClient();
     const suffix = byCluster ? "cluster" : source === "cell" ? "cell" : "enodeb";
     const busySuffix = useBusy ? "_busyhour" : "";
+    const clusterSuffix = !filterClusters
+      ? ""
+      : pickedClusters.length === 1
+        ? `_${pickedClusters[0].replace(/\s+/g, "-")}`
+        : `_${pickedClusters.length}clusters`;
     const save = await ipc.openSaveDialog(
       "rawExport",
-      `raw_data_${suffix}${busySuffix}_${startDay}_${endDay}.csv`,
+      `raw_data_${suffix}${clusterSuffix}${busySuffix}_${startDay}_${endDay}.csv`,
     );
     if (save.canceled || !save.filePath) return;
 
@@ -183,6 +213,7 @@ export function RawExportPage() {
           kpis: formulaKpis.length ? formulaKpis : undefined,
           level,
           counterAgg: byCluster ? counterAgg : undefined,
+          clusters: filterClusters ? pickedClusters : undefined,
         },
         (p, written) => {
           setProgress(p);
@@ -310,6 +341,50 @@ export function RawExportPage() {
                 )}
               </div>
 
+              {/* Cluster filter (§45) */}
+              {canFilterClusters && (
+                <div>
+                  <label style={label}>Clusters</label>
+                  <Segmented
+                    value={clusterMode}
+                    onChange={setClusterMode}
+                    options={[
+                      ["all", "All clusters", "Export every row in the day range"],
+                      [
+                        "selected",
+                        "Selected clusters",
+                        `Export only the ${source === "cell" ? "cells" : "eNodeBs"} that belong to the clusters picked below`,
+                      ],
+                    ] as const}
+                  />
+                  {filterClusters && (
+                    <div style={{ marginTop: sp.md }}>
+                      <MultiSelect
+                        label="Clusters"
+                        options={s.availClusters}
+                        selected={pickedClusters}
+                        onChange={setPickedClusters}
+                        counts={source === "cell" ? s.clusterCellCounts : undefined}
+                        padded={false}
+                      />
+                      <div style={{ fontSize: sz.xs, color: c.textMuted, lineHeight: 1.6, marginTop: sp.sm }}>
+                        {byCluster
+                          ? "Only the picked clusters' rows are written."
+                          : `A ${source === "cell" ? "cell" : "eNodeB"} is exported if it belongs to any picked cluster — once, with all of its Cluster_1…N columns.`}
+                        {pickedCellCount != null && pickedClusters.length > 0 && (
+                          <>
+                            {" "}
+                            <strong style={{ color: c.text }}>{pickedCellCount.toLocaleString()}</strong> cells in{" "}
+                            {pickedClusters.length} cluster{pickedClusters.length === 1 ? "" : "s"}.
+                          </>
+                        )}
+                        {useBusy && " Busy hour stays network-wide, so each row is identical to the unfiltered export."}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Day range */}
               <div>
                 <label style={label}>Day Range</label>
@@ -384,9 +459,18 @@ export function RawExportPage() {
                       <br />
                       <span style={{ color: c.textMuted }}>
                         One row per cluster per hour.{" "}
-                        <strong style={{ color: c.text }}>{s.availClusters.length || "—"}</strong> clusters in the
-                        parsed data; a cell outside every cluster lands in{" "}
-                        <span style={{ fontFamily: f.mono }}>outside cluster</span>.
+                        {filterClusters ? (
+                          <>
+                            <strong style={{ color: c.text }}>{pickedClusters.length}</strong> of{" "}
+                            {s.availClusters.length} clusters selected.
+                          </>
+                        ) : (
+                          <>
+                            <strong style={{ color: c.text }}>{s.availClusters.length || "—"}</strong> clusters in the
+                            parsed data; a cell outside every cluster lands in{" "}
+                            <span style={{ fontFamily: f.mono }}>outside cluster</span>.
+                          </>
+                        )}
                       </span>
                     </>
                   )}

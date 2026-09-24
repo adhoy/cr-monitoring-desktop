@@ -12,7 +12,7 @@ file dialogs) and the store (worker → IPC) changed.
 > guides see `QUICK-START.md` / `PANDUAN-PENGGUNAAN.md`; to install on another PC
 > see `SETUP.md`.
 
-**Version:** 1.17.0
+**Version:** 1.18.0
 
 ## Architecture
 
@@ -106,8 +106,8 @@ Header   ──ipc.exportRaw─────▶   stream enriched rows → CSV on
   from the CSV (§18); formula format is validated before `kpi:parse` runs.
 - **Export Raw Data** — enriched hourly rows (+ cluster, KPI and counter columns)
   streamed to CSV from the main process, **per entity** or **rolled up per
-  cluster** with counters aggregated by the operator chosen in the KPI panel
-  (§27, §43).
+  cluster** with counters aggregated by the operator chosen in the KPI panel,
+  optionally limited to the cells of **selected clusters** (§27, §43, §45).
 
 ## Prerequisites
 

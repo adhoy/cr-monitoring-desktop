@@ -66,6 +66,7 @@ interface ExportRawReq {
   filePath: string
   busyHour?: boolean
   busyHourKpi?: unknown
+  clusters?: string[]
 }
 
 contextBridge.exposeInMainWorld('electronAPI', {

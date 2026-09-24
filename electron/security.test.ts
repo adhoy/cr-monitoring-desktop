@@ -12,6 +12,7 @@ import {
   safeExportLevel,
   safeAgg,
   aggExpr,
+  safeNameList,
   csvEsc,
   safeCsvName,
 } from './security'
@@ -443,5 +444,40 @@ describe('aggExpr', () => {
     // of this path, and the four that are allowed there remain allowed there.
     expect(isSafeQuotedFormula('AVG("a")')).toBe(true)
     expect(isSafeQuotedFormula('median("a")')).toBe(false)
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* safeNameList — raw export cluster filter (§45)                      */
+/* ------------------------------------------------------------------ */
+
+describe('safeNameList', () => {
+  it('treats an absent filter as "no filter"', () => {
+    expect(safeNameList(undefined)).toBeNull()
+    expect(safeNameList(null)).toBeNull()
+  })
+
+  it('keeps the string entries, deduplicated, in order', () => {
+    expect(safeNameList(['CL_X', 'CORE', 'CL_X'])).toEqual(['CL_X', 'CORE'])
+    expect(safeNameList([])).toEqual([])
+  })
+
+  it('fails closed on anything that is not an array', () => {
+    // A filter that arrives mangled must not quietly become "export everything":
+    // an empty list is what the export turns into `1 = 0`.
+    for (const bad of ['CL_X', 0, 1, true, {}, { 0: 'CL_X', length: 1 }]) {
+      expect(safeNameList(bad)).toEqual([])
+    }
+  })
+
+  it('drops non-string entries rather than stringifying them', () => {
+    // `String({toString(){…}})` would run renderer-shaped code in the main process
+    // and `String(null)` would invent a cluster literally named "null".
+    expect(safeNameList(['CL_X', 42, null, { toString: () => "x' OR 1=1 --" }, ['CORE']])).toEqual(['CL_X'])
+  })
+
+  it('leaves quoting to sqlStr — a hostile name survives as one literal', () => {
+    const [name] = safeNameList(["x') OR 1=1 --"])!
+    expect(sqlStr(name)).toBe("'x'') OR 1=1 --'")
   })
 })
